@@ -29,7 +29,6 @@ import {
 } from '../types';
 import { SUPPORTED_LANGUAGES, getLanguageByCode } from '../data/languages';
 import {
-  DEFAULT_PIPELINE_STEPS,
   buildMockSegments,
   computeCoverage,
   createInitialDemoJob,
@@ -37,9 +36,17 @@ import {
 } from '../data/mockDemo';
 import { ISLAvatarPanel } from './ISLAvatarPanel';
 import { downloadSRT, formatTimeShort } from '../lib/srt';
-import { askVideoBackend, BackendHealth } from '../lib/api';
+import {
+  askVideoBackend,
+  BackendHealth,
+  createBackendJob,
+  fetchBackendJob,
+  redubBackendJob,
+} from '../lib/api';
 
 const ACCEPTED_EXTS = ['.mp4', '.mov', '.webm'];
+const SAMPLE_JOB_ID = 'demo-arrays-pointers';
+const LAST_JOB_KEY = 'bolsign_last_job_id';
 
 interface WorkspaceProps {
   health: BackendHealth;
@@ -81,6 +88,64 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
   // Track if user edited transcript
   const [dirtyTranscript, setDirtyTranscript] = useState(false);
   const [redubbing, setRedubbing] = useState(false);
+  const [redubError, setRedubError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const objectUrlRef = useRef<string | null>(null);
+
+  const isSampleJob = job.id === SAMPLE_JOB_ID;
+
+  // Clean up any created object URL on unmount
+  useEffect(() => {
+    return () => {
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+        objectUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  // Poll backend while a real job is processing
+  useEffect(() => {
+    if (isSampleJob) return;
+    if (job.status !== 'uploading' && job.status !== 'processing') return;
+
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const updated = await fetchBackendJob(job.id);
+        if (cancelled) return;
+        if (!updated) {
+          setJob((prev) => ({
+            ...prev,
+            status: 'expired',
+            error: 'Job not found or expired on the server.',
+          }));
+          return;
+        }
+        setJob((prev) => ({
+          ...updated,
+          videoUrl: updated.videoUrl ?? prev.videoUrl,
+        }));
+        if (updated.duration > 0) {
+          setSourceLang(updated.sourceLang);
+          setTargetLang(updated.targetLang);
+        }
+      } catch (err) {
+        if (cancelled) return;
+        setJob((prev) => ({
+          ...prev,
+          status: 'error',
+          error: err instanceof Error ? err.message : 'Failed to poll job status.',
+        }));
+      }
+    };
+
+    const timer = window.setInterval(poll, 800);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [job.id, job.status, isSampleJob]);
 
   // Simulated clock when playing the built-in demo (no real video file attached)
   useEffect(() => {
@@ -116,13 +181,50 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
     }
   }, [audioTrack, job.videoUrl, job.dubbedAudioUrl]);
 
-  // Reset if user opened workspace explicitly
+  // Load persisted job from backend (?job=<id> or sessionStorage) if present;
+  // otherwise show the clearly labelled sample lecture.
   useEffect(() => {
-    if (initialDemo) {
+    let cancelled = false;
+    const params = new URLSearchParams(window.location.search);
+    const savedId = params.get('job') || window.sessionStorage.getItem(LAST_JOB_KEY);
+
+    if (savedId && savedId !== SAMPLE_JOB_ID && health.online) {
+      fetchBackendJob(savedId)
+        .then((loaded) => {
+          if (cancelled) return;
+          if (loaded) {
+            setJob(loaded);
+            setSourceLang(loaded.sourceLang);
+            setTargetLang(loaded.targetLang);
+            setLockedTerms(loaded.lockedTerms ?? []);
+          } else {
+            window.sessionStorage.removeItem(LAST_JOB_KEY);
+            if (initialDemo) {
+              setJob({
+                ...createInitialDemoJob(targetLang),
+                notice: 'Previous job expired or was cleared after restart. Showing sample lecture data.',
+              });
+            }
+          }
+        })
+        .catch(() => {
+          if (!cancelled && initialDemo) {
+            setJob(createInitialDemoJob(targetLang));
+          }
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (initialDemo && job.id === SAMPLE_JOB_ID) {
       setJob(createInitialDemoJob(targetLang));
     }
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialDemo]);
+  }, [initialDemo, health.online]);
 
   const activeSegment = useMemo(() => {
     return (
@@ -165,73 +267,73 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
     setSelectedFile(file);
   };
 
-  const runMockPipeline = async (file: File | null, customTarget: LanguageCode = targetLang) => {
-    const objectUrl = file ? URL.createObjectURL(file) : undefined;
-    const steps: PipelineStepState[] = DEFAULT_PIPELINE_STEPS.map((s) => ({ ...s, status: 'pending' }));
-
-    setJob({
-      id: `job-${Date.now()}`,
-      title: file ? file.name.replace(/\.[^.]+$/, '') : 'Intro to Arrays, Pointers & Loops',
-      filename: file ? file.name : 'cs101-arrays-pointers.mp4',
-      duration: 31.4,
-      sourceLang,
-      targetLang: customTarget,
-      mockMode: true,
-      status: 'processing',
-      steps,
-      segments: [],
-      lockedTerms,
-      coverage: { total: 0, signed: 0, fingerspelled: 0, skipped: 0, signedPct: 0, fingerspelledPct: 0, skippedPct: 0 },
-      videoUrl: objectUrl,
-      createdAt: new Date().toISOString(),
-      notice: health.mockMode
-        ? 'MOCK_MODE is active. Using sample transcript & translations with no paid API calls.'
-        : 'Processing via backend pipeline.',
-    });
+  const loadSampleLecture = () => {
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
+    window.sessionStorage.removeItem(LAST_JOB_KEY);
+    setUploadError(null);
+    setRedubError(null);
     setCurrentTime(0);
     setIsPlaying(false);
     setDirtyTranscript(false);
     setAskHistory([]);
-
-    // Step through each stage smoothly
-    for (let i = 0; i < steps.length; i++) {
-      setJob((prev) => ({
-        ...prev,
-        steps: prev.steps.map((s, idx) =>
-          idx < i ? { ...s, status: 'done' } : idx === i ? { ...s, status: 'running' } : s
-        ),
-      }));
-      await new Promise((r) => setTimeout(r, 340));
-    }
-
-    const segments = buildMockSegments(customTarget, lockedTerms);
-    setJob((prev) => ({
-      ...prev,
-      status: 'ready',
-      steps: prev.steps.map((s) => ({ ...s, status: 'done' })),
-      segments,
-      coverage: computeCoverage(segments),
-      lockedTerms,
-    }));
+    const demo = createInitialDemoJob(targetLang);
+    setSourceLang('en-IN');
+    setLockedTerms(demo.lockedTerms);
+    setJob(demo);
   };
 
   const handleStartProcessing = async (e: React.FormEvent) => {
     e.preventDefault();
     setUploadError(null);
+    setRedubError(null);
     if (!rightsConfirmed) {
       setUploadError('Please confirm that you own or have permission to dub this video.');
       return;
     }
     if (!selectedFile) {
-      setUploadError('Choose an MP4, MOV, or WebM file first (or use the built-in sample lecture below).');
+      setUploadError('Choose an MP4, MOV, or WebM file first (or click "Load sample lecture" below).');
       return;
     }
-    await runMockPipeline(selectedFile, targetLang);
+    if (!health.online) {
+      setUploadError('Backend is offline. Cannot process uploaded videos without the backend API; use "Load sample lecture" to preview sample data.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const created = await createBackendJob({
+        file: selectedFile,
+        sourceLang,
+        targetLang,
+        lockedTerms,
+        rightsConfirmed,
+      });
+
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+      }
+      const objectUrl = URL.createObjectURL(selectedFile);
+      objectUrlRef.current = objectUrl;
+
+      window.sessionStorage.setItem(LAST_JOB_KEY, created.id);
+      setJob({ ...created, videoUrl: objectUrl });
+      setCurrentTime(0);
+      setIsPlaying(false);
+      setDirtyTranscript(false);
+      setAskHistory([]);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'Upload failed.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleTargetLangChange = (code: LanguageCode) => {
     setTargetLang(code);
-    if (job.status === 'ready') {
+    if (isSampleJob && job.status === 'ready') {
       const updatedSegments = buildMockSegments(code, lockedTerms);
       setJob((prev) => ({
         ...prev,
@@ -239,6 +341,9 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
         segments: updatedSegments,
         coverage: computeCoverage(updatedSegments),
       }));
+    } else if (!isSampleJob) {
+      setJob((prev) => ({ ...prev, targetLang: code }));
+      if (job.segments.length > 0) setDirtyTranscript(true);
     }
   };
 
@@ -285,14 +390,31 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
   };
 
   const handleRedub = async () => {
+    setRedubError(null);
+    if (isSampleJob) {
+      setRedubbing(true);
+      setDirtyTranscript(false);
+      setRedubbing(false);
+      setJob((prev) => ({
+        ...prev,
+        notice: `Sample lecture updated locally (${getLanguageByCode(prev.targetLang).name}). No live dubbing ran.`,
+      }));
+      return;
+    }
+
     setRedubbing(true);
-    await new Promise((r) => setTimeout(r, 750));
-    setDirtyTranscript(false);
-    setRedubbing(false);
-    setJob((prev) => ({
-      ...prev,
-      notice: `Re-dub complete (${getLanguageByCode(prev.targetLang).name})${prev.mockMode ? ' in MOCK_MODE' : ''}.`,
-    }));
+    try {
+      const updated = await redubBackendJob(job.id, job.segments, job.targetLang, lockedTerms);
+      setJob((prev) => ({
+        ...updated,
+        videoUrl: updated.videoUrl ?? prev.videoUrl,
+      }));
+      setDirtyTranscript(false);
+    } catch (err) {
+      setRedubError(err instanceof Error ? err.message : 'Re-dub failed.');
+    } finally {
+      setRedubbing(false);
+    }
   };
 
   const handleAsk = async (e: React.FormEvent) => {
@@ -343,10 +465,23 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
             {health.mockMode ? 'MOCK_MODE · No API charges' : 'Live Sarvam Pipeline'}
           </span>
           <span className="rounded-full border border-white/10 bg-white/5 px-3 py-1 text-xs text-slate-300">
-            {health.online ? 'Backend connected' : 'Local browser demo'}
+            {health.online ? 'Backend connected' : 'Backend offline'}
           </span>
+          {isSampleJob && (
+            <span className="rounded-full border border-amber-400/35 bg-amber-400/10 px-3 py-1 text-xs font-medium text-amber-200">
+              Sample data
+            </span>
+          )}
         </div>
       </div>
+
+      {/* Error banner */}
+      {job.error && (
+        <div role="alert" className="mb-4 flex items-start gap-2.5 rounded-xl border border-rose-400/35 bg-rose-400/10 px-4 py-3 text-xs text-rose-100">
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-300" aria-hidden="true" />
+          <div className="flex-1">{job.error}</div>
+        </div>
+      )}
 
       {/* Temporary storage notice */}
       {job.notice && (
@@ -456,13 +591,13 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
           <div className="flex flex-col gap-2 lg:col-span-3">
             <button
               type="submit"
-              disabled={job.status === 'processing'}
+              disabled={submitting || job.status === 'processing'}
               className="primary-btn inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-60"
             >
-              {job.status === 'processing' ? (
+              {submitting || job.status === 'processing' ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  Processing…
+                  {submitting ? 'Uploading…' : 'Processing…'}
                 </>
               ) : (
                 'Process Video'
@@ -470,10 +605,10 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
             </button>
             <button
               type="button"
-              onClick={() => runMockPipeline(null, targetLang)}
+              onClick={loadSampleLecture}
               className="glass-btn rounded-xl px-4 py-1.5 text-xs font-medium text-slate-200"
             >
-              Reload sample lecture
+              Load sample lecture
             </button>
           </div>
         </div>
@@ -503,11 +638,14 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
         {job.steps.map((step) => (
           <div
             key={step.key}
+            title={step.detail || step.status}
             className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-medium transition ${
               step.status === 'done'
                 ? 'border-[#19C6D1]/35 bg-[#19C6D1]/10 text-[#9CF2F7]'
                 : step.status === 'running'
                 ? 'border-[#2F5BFF]/60 bg-[#2F5BFF]/20 text-white'
+                : step.status === 'skipped'
+                ? 'border-amber-400/30 bg-amber-400/10 text-amber-200'
                 : step.status === 'error'
                 ? 'border-rose-400/40 bg-rose-400/10 text-rose-200'
                 : 'border-white/10 bg-white/[0.03] text-slate-400'
@@ -520,9 +658,14 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
             ) : step.status === 'error' ? (
               <AlertCircle className="h-4 w-4 shrink-0 text-rose-300" aria-hidden="true" />
             ) : (
-              <Circle className="h-4 w-4 shrink-0 text-slate-600" aria-hidden="true" />
+              <Circle className={`h-4 w-4 shrink-0 ${step.status === 'skipped' ? 'text-amber-300' : 'text-slate-600'}`} aria-hidden="true" />
             )}
-            <span className="truncate">{step.label}</span>
+            <div className="min-w-0 flex-1">
+              <div className="truncate">{step.label}</div>
+              {step.detail && (
+                <div className="truncate text-[10px] font-normal opacity-80">{step.detail}</div>
+              )}
+            </div>
           </div>
         ))}
       </div>
@@ -723,12 +866,30 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
             </div>
           </div>
 
+          {redubError && (
+            <p role="alert" className="mb-3 inline-flex items-center gap-1.5 text-xs font-medium text-rose-300">
+              <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
+              {redubError}
+            </p>
+          )}
+
           <div className="space-y-4">
             {job.segments.length === 0 ? (
-              <div className="flex items-center justify-center rounded-xl border border-white/10 py-10 text-sm text-slate-400">
-                <Loader2 className="mr-2 h-4 w-4 animate-spin text-[#6E8EFF]" />
-                Preparing transcript…
-              </div>
+              job.status === 'processing' || job.status === 'uploading' ? (
+                <div className="flex items-center justify-center rounded-xl border border-white/10 py-10 text-sm text-slate-400">
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin text-[#6E8EFF]" />
+                  Processing video on backend…
+                </div>
+              ) : (
+                <div className="rounded-xl border border-dashed border-white/15 py-10 text-center text-sm text-slate-400">
+                  <p>No transcript available for this video yet.</p>
+                  <p className="mt-1 text-xs text-slate-500">
+                    {job.error
+                      ? job.error
+                      : 'In MOCK_MODE, BolSign does not attach sample transcripts to your uploaded video. Configure SARVAM_API_KEY for live dubbing, or click "Load sample lecture".'}
+                  </p>
+                </div>
+              )
             ) : (
               job.segments.map((seg) => {
                 const isActive = activeSegment?.id === seg.id;

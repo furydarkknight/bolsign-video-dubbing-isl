@@ -35,7 +35,7 @@ class CoverageStats(BaseModel):
 class PipelineStepState(BaseModel):
     key: Literal["extract", "transcribe", "translate", "voice", "merge", "signs"]
     label: str
-    status: Literal["pending", "running", "done", "error"] = "pending"
+    status: Literal["pending", "running", "done", "skipped", "error"] = "pending"
     detail: Optional[str] = None
 
 

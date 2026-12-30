@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Dict, List
 from urllib.parse import unquote
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -206,9 +206,119 @@ def health():
     }
 
 
-@app.post("/api/jobs", response_model=DubJob)
+def _initial_steps() -> List[PipelineStepState]:
+    return [
+        PipelineStepState(key="extract", label="Extract audio", status="pending"),
+        PipelineStepState(key="transcribe", label="Transcribe", status="pending"),
+        PipelineStepState(key="translate", label="Translate", status="pending"),
+        PipelineStepState(key="voice", label="Generate voice", status="pending"),
+        PipelineStepState(key="merge", label="Merge", status="pending"),
+        PipelineStepState(key="signs", label="Prepare signs", status="pending"),
+    ]
+
+
+def _process_job_background(
+    job_id: str,
+    upload_path: Path,
+    file_hash: str,
+    cache_key: str,
+    source_lang: str,
+    target_lang: str,
+    locked: List[str],
+    is_mock: bool,
+) -> None:
+    """Process a queued job in the background, persisting real step status."""
+    job = load_job(job_id)
+    if not job:
+        upload_path.unlink(missing_ok=True)
+        return
+
+    try:
+        cached = get_cached(cache_key)
+        if cached:
+            upload_path.unlink(missing_ok=True)
+            segments = [TranscriptSegment(**s) for s in cached["segments"]]
+            job.segments = segments
+            job.coverage = _compute_coverage(segments)
+            job.dubbedAudioUrl = cached.get("dubbedAudioUrl")
+            job.steps = [
+                PipelineStepState(
+                    key=s.key,
+                    label=s.label,
+                    status="done",
+                    detail="Loaded from cache",
+                )
+                for s in job.steps
+            ]
+            job.status = "ready"
+            job.notice = "Loaded from cache (no duplicate API cost)."
+            save_job(job, file_hash=file_hash)
+            return
+
+        if is_mock:
+            # Never attach the sample transcript to a user's uploaded video.
+            upload_path.unlink(missing_ok=True)
+            reason = (
+                "Skipped — MOCK_MODE is active"
+                if settings.MOCK_MODE
+                else "Skipped — SARVAM_API_KEY is not configured"
+            )
+            job.steps = [
+                PipelineStepState(key=s.key, label=s.label, status="skipped", detail=reason)
+                for s in job.steps
+            ]
+            job.segments = []
+            job.coverage = CoverageStats()
+            job.status = "ready"
+            job.notice = (
+                f"{reason}. Your video was validated, but no sample transcript was attached. "
+                "Enable live mode with SARVAM_API_KEY to dub your own video, or click 'Load sample lecture' to preview sample data."
+            )
+            save_job(job, file_hash=file_hash)
+            return
+
+        if get_daily_usage() >= settings.DAILY_API_CAP:
+            upload_path.unlink(missing_ok=True)
+            job.status = "error"
+            job.error = "Daily paid API cap reached. Try again tomorrow or enable MOCK_MODE."
+            job.steps = [
+                PipelineStepState(
+                    key=s.key,
+                    label=s.label,
+                    status="error" if s.key == "extract" else "skipped",
+                    detail="Daily paid API cap reached" if s.key == "extract" else "Not run",
+                )
+                for s in job.steps
+            ]
+            save_job(job, file_hash=file_hash)
+            return
+
+        # Live pipeline steps (FFmpeg extraction + Sarvam STT/Translate/TTS + merge)
+        # will be executed here in Phase 3. Until then, report status honestly.
+        upload_path.unlink(missing_ok=True)
+        job.status = "error"
+        job.error = "Live FFmpeg + Sarvam dubbing pipeline is not wired yet (Phase 3)."
+        job.steps = [
+            PipelineStepState(
+                key=s.key,
+                label=s.label,
+                status="error" if s.key == "extract" else "skipped",
+                detail=job.error if s.key == "extract" else "Not run",
+            )
+            for s in job.steps
+        ]
+        save_job(job, file_hash=file_hash)
+    except Exception as exc:
+        upload_path.unlink(missing_ok=True)
+        job.status = "error"
+        job.error = str(exc) or "Unexpected background processing error."
+        save_job(job, file_hash=file_hash)
+
+
+@app.post("/api/jobs", response_model=DubJob, status_code=202)
 async def create_job(
     request: Request,
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     source_lang: str = Form("en-IN"),
     target_lang: str = Form("hi-IN"),
@@ -283,51 +393,36 @@ async def create_job(
     file_hash = hasher.hexdigest()
     cache_key = f"{file_hash}:{source_lang}:{target_lang}"
 
-    steps = [
-        PipelineStepState(key="extract", label="Extract audio", status="done"),
-        PipelineStepState(key="transcribe", label="Transcribe", status="done"),
-        PipelineStepState(key="translate", label="Translate", status="done"),
-        PipelineStepState(key="voice", label="Generate voice", status="done"),
-        PipelineStepState(key="merge", label="Merge", status="done"),
-        PipelineStepState(key="signs", label="Prepare signs", status="done"),
-    ]
-
-    cached = get_cached(cache_key)
-    if cached:
-        upload_path.unlink(missing_ok=True)
-        segments = [TranscriptSegment(**s) for s in cached["segments"]]
-        notice = "Loaded from cache (no duplicate API cost)."
-    elif is_mock:
-        upload_path.unlink(missing_ok=True)
-        segments = _sample_segments(locked)
-        notice = "MOCK_MODE active: using sample transcript and translations with no paid API calls."
-    else:
-        if get_daily_usage() >= settings.DAILY_API_CAP:
-            upload_path.unlink(missing_ok=True)
-            raise HTTPException(status_code=429, detail="Daily paid API cap reached. Try again tomorrow or enable MOCK_MODE.")
-        increment_daily_usage()
-        segments = _sample_segments(locked)
-        set_cached(cache_key, {"segments": [s.model_dump() for s in segments]})
-        notice = "Job saved. Connect FFmpeg + Sarvam audio chunking for full end-to-end audio merging."
-
     job = DubJob(
         id=job_id,
         title=Path(file.filename or "lecture").stem,
         filename=file.filename or f"upload{ext}",
-        duration=round(duration, 2) if duration is not None else 31.4,
+        duration=round(duration, 2) if duration is not None else 0.0,
         sourceLang=source_lang,
         targetLang=target_lang,
         mockMode=is_mock,
-        status="ready",
-        steps=steps,
-        segments=segments,
+        status="processing",
+        steps=_initial_steps(),
+        segments=[],
         lockedTerms=locked,
-        coverage=_compute_coverage(segments),
+        coverage=CoverageStats(),
         createdAt=now.isoformat(),
         expiresAt=expires.isoformat(),
-        notice=notice,
+        notice="Queued for processing…",
     )
     save_job(job, file_hash=file_hash)
+
+    background_tasks.add_task(
+        _process_job_background,
+        job_id,
+        upload_path,
+        file_hash,
+        cache_key,
+        source_lang,
+        target_lang,
+        locked,
+        is_mock,
+    )
     return job
 
 

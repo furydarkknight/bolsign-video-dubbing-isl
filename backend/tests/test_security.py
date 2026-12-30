@@ -182,7 +182,7 @@ class TestVideoDurationLimit:
                 files={"file": ("ok.mp4", io.BytesIO(b"fake-video"), "video/mp4")},
                 data={"rights_confirmed": "true"},
             )
-        assert res.status_code == 200
+        assert res.status_code == 202
         assert res.json()["duration"] == 120.0
 
     def test_rejects_invalid_video_metadata(self, isolated_env):

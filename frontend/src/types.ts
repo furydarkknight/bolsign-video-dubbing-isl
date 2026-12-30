@@ -59,7 +59,7 @@ export type PipelineStepKey =
 export interface PipelineStepState {
   key: PipelineStepKey;
   label: string;
-  status: 'pending' | 'running' | 'done' | 'error';
+  status: 'pending' | 'running' | 'done' | 'skipped' | 'error';
   detail?: string;
 }
 
