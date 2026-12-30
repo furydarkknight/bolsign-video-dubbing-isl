@@ -51,9 +51,18 @@ class Settings:
     STT_CHUNK_SECONDS: float = float(os.getenv("STT_CHUNK_SECONDS", "28.0"))
     JOB_RETENTION_MINUTES: int = _int_env("JOB_RETENTION_MINUTES", 45)
     DAILY_API_CAP: int = _int_env("DAILY_API_CAP", 25)
+    DAILY_SPEND_CAP_CREDITS: int = _int_env("DAILY_SPEND_CAP_CREDITS", 100)
+    CREDITS_PER_MINUTE: int = _int_env("CREDITS_PER_MINUTE", 1)
+    NEW_USER_FREE_CREDITS: int = _int_env("NEW_USER_FREE_CREDITS", 3)
+    CREDIT_PACK_CREDITS: int = _int_env("CREDIT_PACK_CREDITS", 10)
+    CREDIT_PACK_PRICE_PAISE: int = _int_env("CREDIT_PACK_PRICE_PAISE", 4900)
+    AUTH_REQUIRED: bool = _bool_env("AUTH_REQUIRED", False)
     TRUSTED_PROXY_HOPS: int = _default_trusted_proxy_hops()
     RATE_LIMIT_PER_MIN: int = _int_env("RATE_LIMIT_PER_MIN", 30)
     SARVAM_API_KEY: str = os.getenv("SARVAM_API_KEY", "").strip()
+    RAZORPAY_KEY_ID: str = os.getenv("RAZORPAY_KEY_ID", "").strip()
+    RAZORPAY_KEY_SECRET: str = os.getenv("RAZORPAY_KEY_SECRET", "").strip()
+    RAZORPAY_WEBHOOK_SECRET: str = os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()
 
     STT_PROVIDER: str = os.getenv("STT_PROVIDER", "sarvam").strip().lower()
     TRANSLATE_PROVIDER: str = os.getenv("TRANSLATE_PROVIDER", "sarvam").strip().lower()
@@ -77,6 +86,10 @@ class Settings:
     @property
     def sarvam_configured(self) -> bool:
         return bool(self.SARVAM_API_KEY)
+
+    @property
+    def razorpay_configured(self) -> bool:
+        return bool(self.RAZORPAY_KEY_ID and self.RAZORPAY_KEY_SECRET)
 
 
 settings = Settings()

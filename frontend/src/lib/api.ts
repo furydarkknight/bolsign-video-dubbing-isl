@@ -1,15 +1,156 @@
 import { AskAnswer, DubJob, LanguageCode, TranscriptSegment } from '../types';
 import { answerFromTranscript } from './askVideo';
 
+const AUTH_TOKEN_KEY = 'bolsign_auth_token';
+
+export function getAuthToken(): string | null {
+  try {
+    return window.localStorage.getItem(AUTH_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setAuthToken(token: string | null): void {
+  try {
+    if (token) window.localStorage.setItem(AUTH_TOKEN_KEY, token);
+    else window.localStorage.removeItem(AUTH_TOKEN_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const token = getAuthToken();
+  return token ? { ...extra, Authorization: `Bearer ${token}` } : extra;
+}
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  createdAt: string;
+}
+
+export interface AuthResponse {
+  token: string;
+  user: AuthUser;
+  credits: number;
+}
+
+export interface PricingInfo {
+  creditsPerMinute: number;
+  freeCredits: number;
+  packCredits: number;
+  packPricePaise: number;
+  currency: string;
+  maxVideoSeconds: number;
+  dailySpendCapCredits: number;
+  razorpayConfigured: boolean;
+  razorpayKeyId: string | null;
+  mockMode: boolean;
+}
+
 export interface BackendHealth {
   status: string;
   mockMode: boolean;
   ffmpegAvailable: boolean;
+  ffprobeAvailable?: boolean;
   sarvamConfigured: boolean;
+  razorpayConfigured?: boolean;
   dailyApiRemaining: number;
+  dailySpendCredits?: number;
+  dailySpendCapCredits?: number;
+  creditsPerMinute?: number;
+  newUserFreeCredits?: number;
+  authRequired?: boolean;
   maxUploadMb: number;
   maxVideoSeconds: number;
   online: boolean;
+}
+
+export async function registerUser(email: string, password: string): Promise<AuthResponse> {
+  const res = await fetch('/api/auth/register', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Sign up failed' }));
+    throw new Error(err.detail || 'Sign up failed');
+  }
+  const data: AuthResponse = await res.json();
+  setAuthToken(data.token);
+  return data;
+}
+
+export async function loginUser(email: string, password: string): Promise<AuthResponse> {
+  const res = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Sign in failed' }));
+    throw new Error(err.detail || 'Sign in failed');
+  }
+  const data: AuthResponse = await res.json();
+  setAuthToken(data.token);
+  return data;
+}
+
+export async function logoutUser(): Promise<void> {
+  await fetch('/api/auth/logout', { method: 'POST', headers: authHeaders() }).catch(() => {});
+  setAuthToken(null);
+}
+
+export async function fetchMe(): Promise<{ user: AuthUser; credits: number; ledger: Array<{ id: number; delta: number; reason: string; refId?: string; createdAt: string }> } | null> {
+  const token = getAuthToken();
+  if (!token) return null;
+  const res = await fetch('/api/auth/me', { headers: authHeaders() });
+  if (res.status === 401) {
+    setAuthToken(null);
+    return null;
+  }
+  if (!res.ok) return null;
+  return res.json();
+}
+
+export async function deleteMyAccount(): Promise<void> {
+  const res = await fetch('/api/auth/me', { method: 'DELETE', headers: authHeaders() });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Delete failed' }));
+    throw new Error(err.detail || 'Delete failed');
+  }
+  setAuthToken(null);
+}
+
+export async function fetchPricing(): Promise<PricingInfo | null> {
+  try {
+    const res = await fetch('/api/pricing');
+    if (!res.ok) return null;
+    return res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function createCreditOrder(): Promise<{
+  orderId: string;
+  amountPaise: number;
+  currency: string;
+  credits: number;
+  keyId: string | null;
+  mock: boolean;
+}> {
+  const res = await fetch('/api/payments/razorpay/order', {
+    method: 'POST',
+    headers: authHeaders(),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Order creation failed' }));
+    throw new Error(err.detail || 'Order creation failed');
+  }
+  return res.json();
 }
 
 export async function fetchHealth(): Promise<BackendHealth> {
@@ -65,7 +206,7 @@ export async function createBackendJob(params: {
   form.append('rights_confirmed', String(params.rightsConfirmed));
   form.append('review_before_voice', String(params.reviewBeforeVoice ?? true));
 
-  const res = await fetch('/api/jobs', { method: 'POST', body: form });
+  const res = await fetch('/api/jobs', { method: 'POST', headers: authHeaders(), body: form });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Upload failed' }));
     throw new Error(err.detail || 'Upload failed');
@@ -81,7 +222,7 @@ export async function voiceReviewedJob(
 ): Promise<DubJob> {
   const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/voice`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ segments, targetLang, lockedTerms }),
   });
   if (!res.ok) {
@@ -92,7 +233,7 @@ export async function voiceReviewedJob(
 }
 
 export async function fetchBackendJob(jobId: string): Promise<DubJob | null> {
-  const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+  const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, { headers: authHeaders() });
   if (res.status === 404) return null;
   if (!res.ok) throw new Error('Failed to fetch job');
   return res.json();
@@ -106,7 +247,7 @@ export async function redubBackendJob(
 ): Promise<DubJob> {
   const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/redub`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ segments, targetLang, lockedTerms }),
   });
   if (!res.ok) {
@@ -124,7 +265,7 @@ export async function askVideoBackend(
   try {
     const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/ask`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ question }),
     });
     if (!res.ok) throw new Error('Backend QA unavailable');

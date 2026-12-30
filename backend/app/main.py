@@ -16,12 +16,23 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import SUPPORTED_LANGUAGES, settings
 from .db import (
+    charge_job_credits,
+    create_user,
+    delete_user_data,
+    fulfill_payment_order,
     get_cached,
+    get_credit_balance,
+    get_daily_spend_credits,
     get_daily_usage,
+    get_user_by_email,
     increment_daily_usage,
     init_db,
+    list_ledger_entries,
+    list_user_jobs,
     load_job,
+    refund_job_credits,
     save_job,
+    save_payment_order,
     set_cached,
 )
 from .models import (
@@ -34,8 +45,22 @@ from .models import (
     TranscriptSegment,
     WordToken,
 )
+from .services.auth import (
+    create_session,
+    delete_current_session,
+    get_optional_user,
+    hash_password,
+    require_user,
+    verify_password,
+)
 from .services.cleanup import cleanup_old_files
 from .services.media import MediaError, probe_video_duration
+from .services.payments import (
+    calculate_job_credits,
+    create_razorpay_order,
+    verify_checkout_signature,
+    verify_webhook_signature,
+)
 from .services.pipeline import (
     DailyCapExceeded,
     build_cache_key,
@@ -135,16 +160,212 @@ def on_startup() -> None:
 @app.get("/health")
 def health():
     used = get_daily_usage()
+    spend = get_daily_spend_credits()
     return {
         "status": "ok",
         "mockMode": settings.MOCK_MODE,
         "ffmpegAvailable": settings.ffmpeg_available,
         "ffprobeAvailable": settings.ffprobe_available,
         "sarvamConfigured": settings.sarvam_configured,
+        "razorpayConfigured": settings.razorpay_configured,
         "dailyApiRemaining": max(0, settings.DAILY_API_CAP - used),
+        "dailySpendCredits": spend,
+        "dailySpendCapCredits": settings.DAILY_SPEND_CAP_CREDITS,
+        "creditsPerMinute": settings.CREDITS_PER_MINUTE,
+        "newUserFreeCredits": settings.NEW_USER_FREE_CREDITS,
+        "authRequired": settings.AUTH_REQUIRED,
         "maxUploadMb": settings.MAX_UPLOAD_MB,
         "maxVideoSeconds": settings.MAX_VIDEO_SECONDS,
     }
+
+
+def _check_job_access(job: DubJob, request: Request) -> None:
+    """Enforce private per-user job ownership when job has an owner."""
+    if not job.userId:
+        return
+    user = get_optional_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Sign in to access this job.")
+    if user["id"] != job.userId:
+        raise HTTPException(status_code=403, detail="You do not have permission to access this job.")
+
+
+@app.get("/api/pricing")
+def get_pricing():
+    return {
+        "creditsPerMinute": settings.CREDITS_PER_MINUTE,
+        "freeCredits": settings.NEW_USER_FREE_CREDITS,
+        "packCredits": settings.CREDIT_PACK_CREDITS,
+        "packPricePaise": settings.CREDIT_PACK_PRICE_PAISE,
+        "currency": "INR",
+        "maxVideoSeconds": settings.MAX_VIDEO_SECONDS,
+        "dailySpendCapCredits": settings.DAILY_SPEND_CAP_CREDITS,
+        "razorpayConfigured": settings.razorpay_configured,
+        "razorpayKeyId": settings.RAZORPAY_KEY_ID if settings.razorpay_configured else None,
+        "mockMode": settings.MOCK_MODE,
+    }
+
+
+@app.post("/api/auth/register")
+def register(payload: dict, request: Request):
+    _check_rate_limit(request)
+    email = str(payload.get("email") or "").strip().lower()
+    password = str(payload.get("password") or "")
+    if not email or "@" not in email or "." not in email.split("@")[-1]:
+        raise HTTPException(status_code=400, detail="Please enter a valid email address.")
+    if len(password) < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters.")
+    if get_user_by_email(email):
+        raise HTTPException(status_code=409, detail="An account with this email already exists.")
+
+    user_id = f"usr_{uuid.uuid4().hex[:12]}"
+    pw_hash, pw_salt = hash_password(password)
+    user = create_user(user_id, email, pw_hash, pw_salt, free_credits=settings.NEW_USER_FREE_CREDITS)
+    token = create_session(user_id)
+    return {
+        "token": token,
+        "user": user,
+        "credits": get_credit_balance(user_id),
+    }
+
+
+@app.post("/api/auth/login")
+def login(payload: dict, request: Request):
+    _check_rate_limit(request)
+    email = str(payload.get("email") or "").strip().lower()
+    password = str(payload.get("password") or "")
+    row = get_user_by_email(email)
+    if not row or not verify_password(password, row["password_hash"], row["password_salt"]):
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+    token = create_session(row["id"])
+    return {
+        "token": token,
+        "user": {"id": row["id"], "email": row["email"], "createdAt": row["created_at"]},
+        "credits": get_credit_balance(row["id"]),
+    }
+
+
+@app.post("/api/auth/logout")
+def logout(request: Request):
+    delete_current_session(request)
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def get_me(request: Request):
+    user = require_user(request)
+    return {
+        "user": user,
+        "credits": get_credit_balance(user["id"]),
+        "ledger": list_ledger_entries(user["id"]),
+    }
+
+
+@app.delete("/api/auth/me")
+def delete_my_data(request: Request):
+    user = require_user(request)
+    # Remove any output files belonging to this user's jobs
+    for job in list_user_jobs(user["id"], limit=500):
+        (settings.OUTPUTS_DIR / f"{job.id}.wav").unlink(missing_ok=True)
+        (settings.OUTPUTS_DIR / f"{job.id}_dubbed.mp4").unlink(missing_ok=True)
+    deleted = delete_user_data(user["id"])
+    return {"ok": True, "deleted": deleted}
+
+
+@app.get("/api/jobs", response_model=List[DubJob])
+def list_my_jobs(request: Request):
+    user = require_user(request)
+    return list_user_jobs(user["id"])
+
+
+@app.get("/api/credits")
+def get_credits(request: Request):
+    user = require_user(request)
+    return {
+        "balance": get_credit_balance(user["id"]),
+        "creditsPerMinute": settings.CREDITS_PER_MINUTE,
+        "ledger": list_ledger_entries(user["id"]),
+    }
+
+
+@app.post("/api/payments/razorpay/order")
+async def create_credit_order(request: Request):
+    _check_rate_limit(request)
+    user = require_user(request)
+    receipt = f"rcpt_{uuid.uuid4().hex[:12]}"
+    try:
+        order = await create_razorpay_order(
+            amount_paise=settings.CREDIT_PACK_PRICE_PAISE,
+            currency="INR",
+            receipt=receipt,
+            notes={"user_id": user["id"], "credits": str(settings.CREDIT_PACK_CREDITS)},
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Razorpay order creation failed: {exc}") from exc
+
+    save_payment_order(
+        order_id=order["id"],
+        user_id=user["id"],
+        credits=settings.CREDIT_PACK_CREDITS,
+        amount_paise=settings.CREDIT_PACK_PRICE_PAISE,
+        currency="INR",
+        status="created",
+    )
+    return {
+        "orderId": order["id"],
+        "amountPaise": settings.CREDIT_PACK_PRICE_PAISE,
+        "currency": "INR",
+        "credits": settings.CREDIT_PACK_CREDITS,
+        "keyId": settings.RAZORPAY_KEY_ID if settings.razorpay_configured else None,
+        "mock": bool(order.get("mock", False)),
+    }
+
+
+@app.post("/api/payments/razorpay/verify")
+def verify_credit_payment(payload: dict, request: Request):
+    _check_rate_limit(request)
+    user = require_user(request)
+    order_id = str(payload.get("razorpay_order_id") or "").strip()
+    payment_id = str(payload.get("razorpay_payment_id") or "").strip()
+    signature = str(payload.get("razorpay_signature") or "").strip()
+    if not order_id or not payment_id or not signature:
+        raise HTTPException(status_code=400, detail="Missing Razorpay payment fields.")
+
+    if not verify_checkout_signature(order_id, payment_id, signature):
+        raise HTTPException(status_code=400, detail="Invalid Razorpay payment signature.")
+
+    credited = fulfill_payment_order(order_id, payment_id)
+    return {
+        "ok": True,
+        "credited": credited,
+        "balance": get_credit_balance(user["id"]),
+    }
+
+
+@app.post("/api/payments/razorpay/webhook")
+async def razorpay_webhook(request: Request):
+    raw_body = await request.body()
+    signature = request.headers.get("x-razorpay-signature", "")
+    if not verify_webhook_signature(raw_body, signature):
+        raise HTTPException(status_code=400, detail="Invalid webhook signature.")
+
+    try:
+        event = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid webhook JSON.") from exc
+
+    event_type = event.get("event", "")
+    if event_type in {"order.paid", "payment.captured"}:
+        pay_entity = (event.get("payload") or {}).get("payment", {}).get("entity", {})
+        order_entity = (event.get("payload") or {}).get("order", {}).get("entity", {})
+        order_id = pay_entity.get("order_id") or order_entity.get("id")
+        payment_id = pay_entity.get("id") or f"wh_{order_id}"
+        if order_id:
+            fulfill_payment_order(order_id, payment_id)
+
+    return {"status": "ok", "event": event_type}
 
 
 def _initial_steps() -> List[PipelineStepState]:
@@ -233,10 +454,13 @@ async def _process_job_background(
                 )
                 for s in job.steps
             ]
+            if job.userId and job.creditsCharged > 0:
+                refund_job_credits(job.userId, job.id, job.creditsCharged)
+                job.notice = f"Refunded {job.creditsCharged} credit(s) due to job error."
             save_job(job, file_hash=file_hash)
             return
 
-        await run_dubbing_pipeline(
+        result = await run_dubbing_pipeline(
             job=job,
             upload_path=upload_path,
             file_hash=file_hash,
@@ -246,10 +470,17 @@ async def _process_job_background(
             save_fn=save_job,
             review_before_voice=review_before_voice,
         )
+        if result.status == "error" and result.userId and result.creditsCharged > 0:
+            refund_job_credits(result.userId, result.id, result.creditsCharged)
+            result.notice = f"Refunded {result.creditsCharged} credit(s) because processing failed."
+            save_job(result, file_hash=file_hash)
     except Exception as exc:
         upload_path.unlink(missing_ok=True)
         job.status = "error"
         job.error = str(exc) or "Unexpected background processing error."
+        if job.userId and job.creditsCharged > 0:
+            refund_job_credits(job.userId, job.id, job.creditsCharged)
+            job.notice = f"Refunded {job.creditsCharged} credit(s) because processing failed."
         save_job(job, file_hash=file_hash)
 
 
@@ -266,6 +497,8 @@ async def create_job(
 ):
     _check_rate_limit(request)
     cleanup_old_files()
+
+    current_user = require_user(request) if settings.AUTH_REQUIRED else get_optional_user(request)
 
     if rights_confirmed.lower() != "true":
         raise HTTPException(status_code=400, detail="Please confirm you have rights to process this video.")
@@ -340,8 +573,30 @@ async def create_job(
     file_hash = hasher.hexdigest()
     cache_key = build_cache_key(file_hash, source_lang, target_lang, locked)
 
+    # Calculate and charge credits for signed-in users on non-mock jobs (cache hits are free)
+    credits_charged = 0
+    user_id = current_user["id"] if current_user else None
+    if not is_mock and not get_cached(cache_key):
+        cost = calculate_job_credits(duration if duration is not None else 60.0)
+        if get_daily_spend_credits() + cost > settings.DAILY_SPEND_CAP_CREDITS:
+            upload_path.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=429,
+                detail="Global daily spending limit reached. Please try again tomorrow.",
+            )
+        if user_id is not None:
+            if not charge_job_credits(user_id, job_id, cost):
+                upload_path.unlink(missing_ok=True)
+                raise HTTPException(
+                    status_code=402,
+                    detail=f"Insufficient credits. This video requires {cost} credit(s) ({settings.CREDITS_PER_MINUTE}/min).",
+                )
+            credits_charged = cost
+
     job = DubJob(
         id=job_id,
+        userId=user_id,
+        creditsCharged=credits_charged,
         title=Path(file.filename or "lecture").stem,
         filename=file.filename or f"upload{ext}",
         duration=round(duration, 2) if duration is not None else 0.0,
@@ -375,17 +630,21 @@ async def create_job(
 
 
 @app.get("/api/jobs/{job_id}", response_model=DubJob)
-def get_job(job_id: str):
+def get_job(job_id: str, request: Request):
     job = load_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found or expired after restart.")
+    _check_job_access(job, request)
     return job
 
 
 @app.get("/api/jobs/{job_id}/dubbed-audio")
-def get_dubbed_audio(job_id: str):
+def get_dubbed_audio(job_id: str, request: Request):
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job_id):
         raise HTTPException(status_code=400, detail="Invalid job ID.")
+    job = load_job(job_id)
+    if job:
+        _check_job_access(job, request)
     outputs_root = settings.OUTPUTS_DIR.resolve()
     audio_path = (outputs_root / f"{job_id}.wav").resolve()
     try:
@@ -398,9 +657,12 @@ def get_dubbed_audio(job_id: str):
 
 
 @app.get("/api/jobs/{job_id}/dubbed-video")
-def get_dubbed_video(job_id: str):
+def get_dubbed_video(job_id: str, request: Request):
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job_id):
         raise HTTPException(status_code=400, detail="Invalid job ID.")
+    job = load_job(job_id)
+    if job:
+        _check_job_access(job, request)
     outputs_root = settings.OUTPUTS_DIR.resolve()
     video_path = (outputs_root / f"{job_id}_dubbed.mp4").resolve()
     try:
@@ -419,6 +681,7 @@ async def voice_reviewed_job(job_id: str, payload: RedubRequest, request: Reques
     job = load_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found or expired.")
+    _check_job_access(job, request)
     if payload.targetLang not in SUPPORTED_LANGUAGES:
         raise HTTPException(
             status_code=400,
@@ -467,6 +730,7 @@ async def redub_job(job_id: str, payload: RedubRequest, request: Request):
     job = load_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found or expired.")
+    _check_job_access(job, request)
     if payload.targetLang not in SUPPORTED_LANGUAGES:
         raise HTTPException(
             status_code=400,
@@ -534,6 +798,7 @@ def ask_video(job_id: str, payload: AskRequest, request: Request):
     job = load_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found or expired.")
+    _check_job_access(job, request)
     return answer_from_transcript(payload.question, job.segments)
 
 
