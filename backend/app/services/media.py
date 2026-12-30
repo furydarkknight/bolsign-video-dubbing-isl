@@ -1,3 +1,4 @@
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -88,50 +89,125 @@ def extract_audio_wav(video_path: Path, out_wav_path: Path) -> Path:
     return out_wav_path
 
 
-def split_audio_chunks(
-    wav_path: Path, chunks_dir: Path, max_chunk_seconds: float = 28.0
-) -> List[Tuple[Path, float]]:
-    """Split WAV audio into chunks <= max_chunk_seconds (fits Sarvam 30s REST limit).
+def parse_silencedetect_output(stderr_text: str, total_duration: Optional[float] = None) -> List[Tuple[float, float]]:
+    """Parse FFmpeg silencedetect stderr into (start, end) silence intervals."""
+    starts = [float(m.group(1)) for m in re.finditer(r"silence_start:\s*([0-9]+(?:\.[0-9]+)?)", stderr_text)]
+    ends = [float(m.group(1)) for m in re.finditer(r"silence_end:\s*([0-9]+(?:\.[0-9]+)?)", stderr_text)]
+    intervals: List[Tuple[float, float]] = []
+    for idx, st in enumerate(starts):
+        if idx < len(ends):
+            en = ends[idx]
+        elif total_duration is not None:
+            en = total_duration
+        else:
+            continue
+        if en > st:
+            intervals.append((round(st, 3), round(en, 3)))
+    return intervals
 
-    Returns list of (chunk_path, start_offset_seconds).
-    """
+
+def detect_silences(
+    wav_path: Path, noise_db: float = -35.0, min_silence_duration: float = 0.35
+) -> List[Tuple[float, float]]:
+    """Run FFmpeg silencedetect to locate natural pauses for speech-safe splitting."""
     ffmpeg = _require_ffmpeg()
-    chunks_dir.mkdir(parents=True, exist_ok=True)
-    pattern = chunks_dir / "chunk_%03d.wav"
     result = subprocess.run(
         [
             ffmpeg,
             "-y",
             "-i",
             str(wav_path),
+            "-af",
+            f"silencedetect=noise={noise_db}dB:d={min_silence_duration}",
             "-f",
-            "segment",
-            "-segment_time",
-            str(max_chunk_seconds),
-            "-reset_timestamps",
-            "1",
-            "-c",
-            "copy",
-            str(pattern),
+            "null",
+            "-",
         ],
         capture_output=True,
         text=True,
         timeout=60,
         check=False,
     )
-    if result.returncode != 0:
-        raise MediaError(f"FFmpeg audio splitting failed: {(result.stderr or '').strip()}")
+    dur = probe_video_duration(wav_path, required=False)
+    return parse_silencedetect_output(result.stderr or "", total_duration=dur)
 
-    chunk_files = sorted(chunks_dir.glob("chunk_*.wav"))
-    if not chunk_files:
-        raise MediaError("FFmpeg produced no audio chunks.")
+
+def choose_silence_split_points(
+    total_duration: float,
+    silences: List[Tuple[float, float]],
+    max_chunk_seconds: float = 28.0,
+    min_chunk_seconds: float = 4.0,
+) -> List[Tuple[float, float]]:
+    """Return (start, end) chunk windows <= max_chunk_seconds, preferring silence midpoints."""
+    total = max(0.0, float(total_duration))
+    if total <= max_chunk_seconds:
+        return [(0.0, round(total, 3))] if total > 0 else []
+
+    midpoints = sorted((s + e) / 2.0 for s, e in silences if e > s)
+    windows: List[Tuple[float, float]] = []
+    cursor = 0.0
+
+    while total - cursor > max_chunk_seconds:
+        hard_limit = cursor + max_chunk_seconds
+        min_pos = cursor + min_chunk_seconds
+        candidates = [m for m in midpoints if min_pos <= m <= hard_limit]
+        if candidates:
+            # Split at the latest natural silence before the hard limit
+            split_at = candidates[-1]
+        else:
+            # Fallback: allow any silence midpoint strictly after cursor within the limit
+            early = [m for m in midpoints if cursor + 0.5 < m <= hard_limit]
+            split_at = early[-1] if early else hard_limit
+        windows.append((round(cursor, 3), round(split_at, 3)))
+        cursor = split_at
+
+    if total - cursor > 0.05:
+        windows.append((round(cursor, 3), round(total, 3)))
+    return windows
+
+
+def split_audio_chunks(
+    wav_path: Path, chunks_dir: Path, max_chunk_seconds: float = 28.0
+) -> List[Tuple[Path, float]]:
+    """Split WAV audio at silences into chunks <= max_chunk_seconds (fits Sarvam 30s limit).
+
+    Returns list of (chunk_path, start_offset_seconds).
+    """
+    ffmpeg = _require_ffmpeg()
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+    total_duration = probe_video_duration(wav_path, required=False) or max_chunk_seconds
+    silences = detect_silences(wav_path)
+    windows = choose_silence_split_points(
+        total_duration, silences, max_chunk_seconds=max_chunk_seconds
+    )
+    if not windows:
+        raise MediaError("No audio content to split.")
 
     chunks_with_offsets: List[Tuple[Path, float]] = []
-    offset = 0.0
-    for cpath in chunk_files:
-        chunks_with_offsets.append((cpath, round(offset, 3)))
-        dur = probe_video_duration(cpath, required=False)
-        offset += dur if dur is not None else max_chunk_seconds
+    for idx, (start_sec, end_sec) in enumerate(windows):
+        out_path = chunks_dir / f"chunk_{idx:03d}.wav"
+        result = subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-i",
+                str(wav_path),
+                "-ss",
+                f"{start_sec:.3f}",
+                "-to",
+                f"{end_sec:.3f}",
+                "-c",
+                "copy",
+                str(out_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if result.returncode != 0 or not out_path.exists():
+            raise MediaError(f"FFmpeg audio splitting failed: {(result.stderr or '').strip()}")
+        chunks_with_offsets.append((out_path, round(start_sec, 3)))
     return chunks_with_offsets
 
 

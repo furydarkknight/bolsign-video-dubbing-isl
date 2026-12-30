@@ -130,8 +130,65 @@ class TestSarvamProviders:
         assert segs == [{"start": 0.5, "end": 3.2, "text": "Hello world", "confidence": 0.98}]
         sent_data = mock_client.post.call_args.kwargs["data"]
         assert sent_data["model"] == "saaras:v4"
-        assert sent_data["timestamp_granularity"] == "segment"
+        assert sent_data["timestamp_granularity"] == "word"
         assert sent_data["language_code"] == "en-IN"
+
+    def test_stt_groups_word_timestamps_into_short_sentence_segments(self, isolated_env, tmp_path):
+        wav = tmp_path / "chunk.wav"
+        wav.write_bytes(b"wav")
+        hits = []
+        provider = SarvamSTTProvider(on_api_call=lambda: hits.append(1))
+
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status = MagicMock()
+        mock_resp.json.return_value = {
+            "words": [
+                {"word": "Hello", "start": 0.0, "end": 0.4},
+                {"word": "world.", "start": 0.45, "end": 0.9},
+                {"word": "Arrays", "start": 1.1, "end": 1.5},
+                {"word": "store", "start": 1.6, "end": 1.9},
+                # Large pause gap >= 0.7s forces a segment break even without punctuation
+                {"word": "data", "start": 2.9, "end": 3.3},
+                {"word": "fast", "start": 3.4, "end": 3.8},
+            ],
+            "language_probability": 0.97,
+        }
+        mock_client = AsyncMock()
+        mock_client.__aenter__.return_value = mock_client
+        mock_client.post.return_value = mock_resp
+
+        with patch("backend.app.providers.sarvam.httpx.AsyncClient", return_value=mock_client):
+            segs = asyncio.run(provider.transcribe(wav, "en-IN"))
+
+        assert len(segs) == 3
+        assert segs[0]["text"] == "Hello world."
+        assert (segs[0]["start"], segs[0]["end"]) == (0.0, 0.9)
+        assert segs[1]["text"] == "Arrays store"
+        assert (segs[1]["start"], segs[1]["end"]) == (1.1, 1.9)
+        assert segs[2]["text"] == "data fast"
+        assert (segs[2]["start"], segs[2]["end"]) == (2.9, 3.8)
+
+    def test_silence_detection_parsing_and_splitting(self):
+        from backend.app.services.media import (
+            choose_silence_split_points,
+            parse_silencedetect_output,
+        )
+
+        stderr = (
+            "[silencedetect @ 0x1] silence_start: 12.0\n"
+            "[silencedetect @ 0x1] silence_end: 13.0 | silence_duration: 1.0\n"
+            "[silencedetect @ 0x1] silence_start: 24.0\n"
+            "[silencedetect @ 0x1] silence_end: 25.0 | silence_duration: 1.0\n"
+            "[silencedetect @ 0x1] silence_start: 48.0\n"
+            "[silencedetect @ 0x1] silence_end: 49.0 | silence_duration: 1.0\n"
+        )
+        silences = parse_silencedetect_output(stderr, total_duration=55.0)
+        assert silences == [(12.0, 13.0), (24.0, 25.0), (48.0, 49.0)]
+
+        # Should split at 24.5 (midpoint of 24-25s) and 48.5 (midpoint of 48-49s), never mid-speech!
+        windows = choose_silence_split_points(55.0, silences, max_chunk_seconds=28.0)
+        assert windows == [(0.0, 24.5), (24.5, 48.5), (48.5, 55.0)]
+        assert all((en - st) <= 28.0 for st, en in windows)
 
     def test_translate_protects_locked_terms_and_chunks_long_text(self, isolated_env):
         hits = []

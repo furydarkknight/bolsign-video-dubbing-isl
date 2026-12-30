@@ -66,6 +66,63 @@ def _split_text_chunks(text: str, max_chars: int) -> List[str]:
     return [c for c in chunks if c]
 
 
+def _group_words_into_segments(
+    raw_words: List[dict],
+    default_confidence: float = 0.92,
+    pause_gap_sec: float = 0.7,
+    max_words: int = 18,
+    max_duration_sec: float = 7.5,
+) -> List[dict]:
+    """Group word-level STT timestamps into short sentence-friendly segments."""
+    cleaned: List[dict] = []
+    for w in raw_words:
+        if not isinstance(w, dict):
+            continue
+        tok = str(w.get("word") or w.get("text") or "").strip()
+        if not tok:
+            continue
+        start = float(w.get("start_time_seconds", w.get("start", 0.0)))
+        end = float(w.get("end_time_seconds", w.get("end", start + 0.1)))
+        conf = float(w.get("confidence", default_confidence))
+        cleaned.append({"word": tok, "start": start, "end": max(end, start), "confidence": conf})
+
+    if not cleaned:
+        return []
+
+    segments: List[dict] = []
+    bucket: List[dict] = []
+
+    def _flush() -> None:
+        if not bucket:
+            return
+        start = bucket[0]["start"]
+        end = max(bucket[-1]["end"], start + 0.2)
+        text = " ".join(item["word"] for item in bucket).strip()
+        avg_conf = sum(item["confidence"] for item in bucket) / len(bucket)
+        segments.append(
+            {
+                "start": round(start, 2),
+                "end": round(end, 2),
+                "text": text,
+                "confidence": round(avg_conf, 3),
+            }
+        )
+        bucket.clear()
+
+    for item in cleaned:
+        if bucket:
+            gap = item["start"] - bucket[-1]["end"]
+            cur_dur = item["end"] - bucket[0]["start"]
+            if gap >= pause_gap_sec or len(bucket) >= max_words or cur_dur > max_duration_sec:
+                _flush()
+        bucket.append(item)
+        if item["word"].endswith((".", "?", "!", "।")):
+            _flush()
+
+    _flush()
+    return segments
+
+
 class SarvamSTTProvider(STTProvider):
     """Uses Sarvam AI POST /speech-to-text (Saaras v4). Max 30s per sync REST request."""
 
@@ -79,7 +136,7 @@ class SarvamSTTProvider(STTProvider):
         data = {
             "model": "saaras:v4",
             "mode": "transcribe",
-            "timestamp_granularity": "segment",
+            "timestamp_granularity": "word",
         }
         if source_lang and source_lang.lower() not in {"auto", "unknown"}:
             data["language_code"] = source_lang
@@ -96,7 +153,16 @@ class SarvamSTTProvider(STTProvider):
             resp.raise_for_status()
             payload = resp.json()
 
-        # Primary saaras:v4 segment timestamp format
+        default_conf = float(payload.get("language_probability", 0.92))
+
+        # Primary saaras:v4 word-level timestamp format -> group into short sentences
+        raw_words = payload.get("words")
+        if isinstance(raw_words, list) and raw_words:
+            grouped = _group_words_into_segments(raw_words, default_confidence=default_conf)
+            if grouped:
+                return grouped
+
+        # Segment timestamp format fallback
         raw_segments = payload.get("segments")
         if isinstance(raw_segments, list) and raw_segments:
             out: List[dict] = []
@@ -111,7 +177,7 @@ class SarvamSTTProvider(STTProvider):
                         "start": round(start, 2),
                         "end": round(max(end, start + 0.2), 2),
                         "text": txt,
-                        "confidence": float(seg.get("confidence", payload.get("language_probability", 0.92))),
+                        "confidence": float(seg.get("confidence", default_conf)),
                     }
                 )
             if out:
