@@ -13,13 +13,30 @@ def _bool_env(name: str, default: bool = True) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _int_env(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return int(raw.strip())
+
+
+def _default_trusted_proxy_hops() -> int:
+    raw = os.getenv("TRUSTED_PROXY_HOPS")
+    if raw is not None and raw.strip():
+        return max(0, int(raw.strip()))
+    # Render sets RENDER=true in production behind its single edge proxy.
+    return 1 if _bool_env("RENDER", False) else 0
+
+
 class Settings:
     MOCK_MODE: bool = _bool_env("MOCK_MODE", True)
-    PORT: int = int(os.getenv("PORT", "8000"))
-    MAX_UPLOAD_MB: int = int(os.getenv("MAX_UPLOAD_MB", "60"))
-    MAX_VIDEO_SECONDS: int = int(os.getenv("MAX_VIDEO_SECONDS", "120"))
-    JOB_RETENTION_MINUTES: int = int(os.getenv("JOB_RETENTION_MINUTES", "45"))
-    DAILY_API_CAP: int = int(os.getenv("DAILY_API_CAP", "25"))
+    PORT: int = _int_env("PORT", 8000)
+    MAX_UPLOAD_MB: int = _int_env("MAX_UPLOAD_MB", 60)
+    MAX_VIDEO_SECONDS: int = _int_env("MAX_VIDEO_SECONDS", 120)
+    JOB_RETENTION_MINUTES: int = _int_env("JOB_RETENTION_MINUTES", 45)
+    DAILY_API_CAP: int = _int_env("DAILY_API_CAP", 25)
+    TRUSTED_PROXY_HOPS: int = _default_trusted_proxy_hops()
+    RATE_LIMIT_PER_MIN: int = _int_env("RATE_LIMIT_PER_MIN", 30)
     SARVAM_API_KEY: str = os.getenv("SARVAM_API_KEY", "").strip()
 
     STT_PROVIDER: str = os.getenv("STT_PROVIDER", "sarvam").strip().lower()
@@ -36,6 +53,10 @@ class Settings:
     @property
     def ffmpeg_available(self) -> bool:
         return shutil.which("ffmpeg") is not None
+
+    @property
+    def ffprobe_available(self) -> bool:
+        return shutil.which("ffprobe") is not None
 
     @property
     def sarvam_configured(self) -> bool:

@@ -1,20 +1,33 @@
 import time
-from pathlib import Path
+from typing import Dict
 from ..config import settings
+from ..db import delete_expired_records
 
 
-def cleanup_old_files() -> int:
-    """Remove temporary uploaded/output files older than JOB_RETENTION_MINUTES."""
+def cleanup_expired() -> Dict[str, int]:
+    """Remove expired temporary files and database job/cache rows."""
     cutoff = time.time() - (settings.JOB_RETENTION_MINUTES * 60)
-    removed = 0
-    for folder in (settings.UPLOADS_DIR, settings.OUTPUTS_DIR):
+    files_removed = 0
+    for folder in (settings.UPLOADS_DIR, settings.OUTPUTS_DIR, settings.CACHE_DIR):
         if not folder.exists():
             continue
         for item in folder.iterdir():
             if item.is_file() and item.stat().st_mtime < cutoff:
                 try:
                     item.unlink()
-                    removed += 1
+                    files_removed += 1
                 except OSError:
                     pass
-    return removed
+
+    db_removed = delete_expired_records(settings.JOB_RETENTION_MINUTES)
+    return {
+        "files": files_removed,
+        "jobs": db_removed["jobs"],
+        "cache": db_removed["cache"],
+    }
+
+
+def cleanup_old_files() -> int:
+    """Backward-compatible wrapper returning total removed files + DB rows."""
+    stats = cleanup_expired()
+    return stats["files"] + stats["jobs"] + stats["cache"]

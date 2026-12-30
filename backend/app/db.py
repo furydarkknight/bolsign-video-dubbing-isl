@@ -1,7 +1,7 @@
 import json
 import sqlite3
-from datetime import datetime, timezone
-from typing import Optional
+from datetime import datetime, timedelta, timezone
+from typing import Dict, Optional
 from .config import settings
 from .models import DubJob
 
@@ -103,3 +103,16 @@ def increment_daily_usage() -> int:
         )
         conn.commit()
         return get_daily_usage()
+
+
+def delete_expired_records(retention_minutes: int) -> Dict[str, int]:
+    """Delete expired job and cache rows older than retention_minutes."""
+    cutoff_iso = (datetime.now(timezone.utc) - timedelta(minutes=retention_minutes)).isoformat()
+    with get_conn() as conn:
+        cur_jobs = conn.execute("DELETE FROM jobs WHERE created_at < ?", (cutoff_iso,))
+        cur_cache = conn.execute("DELETE FROM cache WHERE created_at < ?", (cutoff_iso,))
+        conn.commit()
+        return {
+            "jobs": cur_jobs.rowcount if cur_jobs.rowcount is not None and cur_jobs.rowcount >= 0 else 0,
+            "cache": cur_cache.rowcount if cur_cache.rowcount is not None and cur_cache.rowcount >= 0 else 0,
+        }

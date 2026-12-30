@@ -7,6 +7,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List
+from urllib.parse import unquote
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -34,6 +35,7 @@ from .models import (
     WordToken,
 )
 from .services.cleanup import cleanup_old_files
+from .services.media import MediaError, probe_video_duration
 from .services.qa import answer_from_transcript
 
 app = FastAPI(title="BolSign API", version="0.1.0")
@@ -48,7 +50,8 @@ app.add_middleware(
 
 # Simple in-memory rate limiter (requests per minute per IP)
 _rate_buckets: Dict[str, deque] = defaultdict(deque)
-RATE_LIMIT_PER_MIN = 30
+RATE_LIMIT_PER_MIN = settings.RATE_LIMIT_PER_MIN
+UPLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MiB
 
 ALLOWED_EXTS = {".mp4", ".mov", ".webm"}
 SIGNED_VOCAB = {
@@ -72,13 +75,36 @@ STOP_WORDS = {
 }
 
 
+def _get_client_ip(request: Request) -> str:
+    """Return client IP safely behind trusted reverse proxies.
+
+    When TRUSTED_PROXY_HOPS == 0 (direct access), ignore X-Forwarded-For / X-Real-IP
+    so clients cannot spoof them.
+    When TRUSTED_PROXY_HOPS > 0 (e.g. Render sets RENDER=true, 1 edge hop),
+    read the entry appended by the trusted proxy from the RIGHT side of
+    X-Forwarded-For so client-prepended spoofed entries are ignored.
+    """
+    direct_ip = request.client.host if request.client else "unknown"
+    hops = settings.TRUSTED_PROXY_HOPS
+    if hops <= 0:
+        return direct_ip
+    xff = request.headers.get("x-forwarded-for", "")
+    if not xff:
+        return direct_ip
+    parts = [p.strip() for p in xff.split(",") if p.strip()]
+    idx = len(parts) - hops
+    if idx < 0:
+        return direct_ip
+    return parts[idx]
+
+
 def _check_rate_limit(request: Request) -> None:
-    ip = request.client.host if request.client else "unknown"
+    ip = _get_client_ip(request)
     now = time.time()
     q = _rate_buckets[ip]
     while q and now - q[0] > 60:
         q.popleft()
-    if len(q) >= RATE_LIMIT_PER_MIN:
+    if len(q) >= settings.RATE_LIMIT_PER_MIN:
         raise HTTPException(status_code=429, detail="Rate limit exceeded. Please wait a minute.")
     q.append(now)
 
@@ -172,6 +198,7 @@ def health():
         "status": "ok",
         "mockMode": settings.MOCK_MODE,
         "ffmpegAvailable": settings.ffmpeg_available,
+        "ffprobeAvailable": settings.ffprobe_available,
         "sarvamConfigured": settings.sarvam_configured,
         "dailyApiRemaining": max(0, settings.DAILY_API_CAP - used),
         "maxUploadMb": settings.MAX_UPLOAD_MB,
@@ -198,21 +225,63 @@ async def create_job(
     if ext not in ALLOWED_EXTS:
         raise HTTPException(status_code=400, detail="Only MP4, MOV, and WebM uploads are supported.")
 
-    data = await file.read()
-    max_bytes = settings.MAX_UPLOAD_MB * 1024 * 1024
-    if len(data) > max_bytes:
-        raise HTTPException(status_code=413, detail=f"File exceeds {settings.MAX_UPLOAD_MB} MB limit.")
-
     try:
         locked = json.loads(locked_terms) if locked_terms else []
     except json.JSONDecodeError:
         locked = []
 
-    file_hash = hashlib.sha256(data).hexdigest()
-    cache_key = f"{file_hash}:{source_lang}:{target_lang}"
     now = datetime.now(timezone.utc)
     expires = now + timedelta(minutes=settings.JOB_RETENTION_MINUTES)
     job_id = str(uuid.uuid4())[:12]
+    max_bytes = settings.MAX_UPLOAD_MB * 1024 * 1024
+    upload_path = settings.UPLOADS_DIR / f"{job_id}{ext}"
+
+    # Stream upload to disk while enforcing MAX_UPLOAD_MB and computing SHA-256
+    hasher = hashlib.sha256()
+    total_bytes = 0
+    try:
+        with upload_path.open("wb") as out:
+            while True:
+                chunk = await file.read(UPLOAD_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File exceeds {settings.MAX_UPLOAD_MB} MB limit.",
+                    )
+                hasher.update(chunk)
+                out.write(chunk)
+    except HTTPException:
+        upload_path.unlink(missing_ok=True)
+        raise
+    except Exception:
+        upload_path.unlink(missing_ok=True)
+        raise
+
+    if total_bytes == 0:
+        upload_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    # Enforce MAX_VIDEO_SECONDS on the server with ffprobe
+    is_mock = settings.MOCK_MODE or not settings.sarvam_configured
+    try:
+        duration = probe_video_duration(upload_path, required=not is_mock)
+    except MediaError as exc:
+        upload_path.unlink(missing_ok=True)
+        status_code = 503 if "not available" in str(exc).lower() else 400
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+
+    if duration is not None and duration > settings.MAX_VIDEO_SECONDS:
+        upload_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Video exceeds the {settings.MAX_VIDEO_SECONDS}-second limit ({duration:.1f}s).",
+        )
+
+    file_hash = hasher.hexdigest()
+    cache_key = f"{file_hash}:{source_lang}:{target_lang}"
 
     steps = [
         PipelineStepState(key="extract", label="Extract audio", status="done"),
@@ -225,17 +294,18 @@ async def create_job(
 
     cached = get_cached(cache_key)
     if cached:
+        upload_path.unlink(missing_ok=True)
         segments = [TranscriptSegment(**s) for s in cached["segments"]]
         notice = "Loaded from cache (no duplicate API cost)."
-    elif settings.MOCK_MODE or not settings.sarvam_configured:
+    elif is_mock:
+        upload_path.unlink(missing_ok=True)
         segments = _sample_segments(locked)
         notice = "MOCK_MODE active: using sample transcript and translations with no paid API calls."
     else:
         if get_daily_usage() >= settings.DAILY_API_CAP:
+            upload_path.unlink(missing_ok=True)
             raise HTTPException(status_code=429, detail="Daily paid API cap reached. Try again tomorrow or enable MOCK_MODE.")
         increment_daily_usage()
-        upload_path = settings.UPLOADS_DIR / f"{job_id}{ext}"
-        upload_path.write_bytes(data)
         segments = _sample_segments(locked)
         set_cached(cache_key, {"segments": [s.model_dump() for s in segments]})
         notice = "Job saved. Connect FFmpeg + Sarvam audio chunking for full end-to-end audio merging."
@@ -244,10 +314,10 @@ async def create_job(
         id=job_id,
         title=Path(file.filename or "lecture").stem,
         filename=file.filename or f"upload{ext}",
-        duration=31.4,
+        duration=round(duration, 2) if duration is not None else 31.4,
         sourceLang=source_lang,
         targetLang=target_lang,
-        mockMode=settings.MOCK_MODE or not settings.sarvam_configured,
+        mockMode=is_mock,
         status="ready",
         steps=steps,
         segments=segments,
@@ -297,17 +367,50 @@ def ask_video(job_id: str, payload: AskRequest, request: Request):
     return answer_from_transcript(payload.question, job.segments)
 
 
-# Serve built React frontend in production / Docker
-if settings.FRONTEND_DIST.exists():
-    assets_dir = settings.FRONTEND_DIST / "assets"
-    if assets_dir.exists():
-        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+def _safe_spa_path(dist_root: Path, full_path: str) -> Path | None:
+    """Resolve full_path strictly inside dist_root. Returns None on any traversal."""
+    decoded = full_path
+    for _ in range(3):
+        next_decoded = unquote(decoded)
+        if next_decoded == decoded:
+            break
+        decoded = next_decoded
 
-    @app.get("/{full_path:path}")
-    def serve_spa(full_path: str):
-        if full_path.startswith("api/"):
+    if "\x00" in decoded or decoded.startswith(("/", "\\")) or "\\" in decoded:
+        return None
+    if Path(decoded).is_absolute():
+        return None
+
+    root = dist_root.resolve()
+    try:
+        candidate = (root / decoded).resolve()
+        candidate.relative_to(root)
+    except ValueError:
+        return None
+    return candidate
+
+
+# Serve built React frontend in production / Docker
+def register_spa_routes(application: FastAPI, dist_dir: Path) -> None:
+    resolved_dist = dist_dir.resolve()
+    assets_dir = resolved_dist / "assets"
+    if assets_dir.exists():
+        application.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @application.get("/{full_path:path}")
+    def serve_spa(full_path: str, request: Request):
+        raw_path = request.scope.get("raw_path", b"").decode("latin-1", errors="ignore")
+        if full_path.startswith("api/") or full_path == "api":
             return JSONResponse({"detail": "Not found"}, status_code=404)
-        candidate = settings.FRONTEND_DIST / full_path
+        if raw_path.startswith("//"):
+            return JSONResponse({"detail": "Not found"}, status_code=404)
+        candidate = _safe_spa_path(resolved_dist, full_path)
+        if candidate is None:
+            return JSONResponse({"detail": "Not found"}, status_code=404)
         if full_path and candidate.is_file():
             return FileResponse(str(candidate))
-        return FileResponse(str(settings.FRONTEND_DIST / "index.html"))
+        return FileResponse(str(resolved_dist / "index.html"))
+
+
+if settings.FRONTEND_DIST.exists():
+    register_spa_routes(app, settings.FRONTEND_DIST)

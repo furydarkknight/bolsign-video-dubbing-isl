@@ -18,6 +18,8 @@ services:
         value: "45"
       - key: DAILY_API_CAP
         value: "25"
+      - key: TRUSTED_PROXY_HOPS
+        value: "1"
       - key: STT_PROVIDER
         value: sarvam
       - key: TRANSLATE_PROVIDER
