@@ -51,13 +51,14 @@ class DubJob(BaseModel):
     sourceLang: str = "en-IN"
     targetLang: str = "hi-IN"
     mockMode: bool = True
-    status: Literal["uploading", "processing", "ready", "error", "expired"] = "processing"
+    status: Literal["uploading", "processing", "awaiting_review", "ready", "error", "expired"] = "processing"
     steps: List[PipelineStepState] = Field(default_factory=list)
     segments: List[TranscriptSegment] = Field(default_factory=list)
     lockedTerms: List[str] = Field(default_factory=list)
     coverage: CoverageStats = Field(default_factory=CoverageStats)
     videoUrl: Optional[str] = None
     dubbedAudioUrl: Optional[str] = None
+    dubbedVideoUrl: Optional[str] = None
     createdAt: str
     expiresAt: Optional[str] = None
     error: Optional[str] = None

@@ -28,11 +28,27 @@ def _default_trusted_proxy_hops() -> int:
     return 1 if _bool_env("RENDER", False) else 0
 
 
+SUPPORTED_LANGUAGES = (
+    "en-IN",
+    "hi-IN",
+    "bn-IN",
+    "ta-IN",
+    "te-IN",
+    "mr-IN",
+    "gu-IN",
+    "kn-IN",
+    "ml-IN",
+    "pa-IN",
+    "od-IN",
+)
+
+
 class Settings:
     MOCK_MODE: bool = _bool_env("MOCK_MODE", True)
     PORT: int = _int_env("PORT", 8000)
     MAX_UPLOAD_MB: int = _int_env("MAX_UPLOAD_MB", 60)
     MAX_VIDEO_SECONDS: int = _int_env("MAX_VIDEO_SECONDS", 120)
+    STT_CHUNK_SECONDS: float = float(os.getenv("STT_CHUNK_SECONDS", "28.0"))
     JOB_RETENTION_MINUTES: int = _int_env("JOB_RETENTION_MINUTES", 45)
     DAILY_API_CAP: int = _int_env("DAILY_API_CAP", 25)
     TRUSTED_PROXY_HOPS: int = _default_trusted_proxy_hops()

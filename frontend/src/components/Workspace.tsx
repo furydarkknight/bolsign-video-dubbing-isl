@@ -44,6 +44,7 @@ import {
   fetchBackendJob,
   fetchLexicon,
   redubBackendJob,
+  voiceReviewedJob,
 } from '../lib/api';
 import { setBackendLexicon } from '../data/islLexicon';
 
@@ -67,8 +68,14 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
   const [dragActive, setDragActive] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [rightsConfirmed, setRightsConfirmed] = useState(false);
+  const [reviewBeforeVoice, setReviewBeforeVoice] = useState(true);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const maxVideoSeconds = health.maxVideoSeconds || 120;
+  const maxVideoLabel =
+    maxVideoSeconds % 60 === 0
+      ? `${maxVideoSeconds / 60} min`
+      : `${maxVideoSeconds}s`;
 
   // Playback state
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -343,6 +350,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
         targetLang,
         lockedTerms,
         rightsConfirmed,
+        reviewBeforeVoice,
       });
 
       if (objectUrlRef.current) {
@@ -447,7 +455,10 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
 
     setRedubbing(true);
     try {
-      const updated = await redubBackendJob(job.id, job.segments, job.targetLang, lockedTerms);
+      const updated =
+        job.status === 'awaiting_review'
+          ? await voiceReviewedJob(job.id, job.segments, job.targetLang, lockedTerms)
+          : await redubBackendJob(job.id, job.segments, job.targetLang, lockedTerms);
       setJob((prev) => ({
         ...updated,
         videoUrl: updated.videoUrl ?? prev.videoUrl,
@@ -492,7 +503,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
             Dubbing & ISL Workspace
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Upload a clip up to 2 minutes (MP4, MOV, WebM), pick languages, edit the transcript, and inspect signs.
+            Upload a clip up to {maxVideoLabel} (MP4, MOV, WebM), pick languages, edit the transcript, and inspect signs.
           </p>
         </div>
 
@@ -587,7 +598,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
               <p className="text-xs text-slate-400">
                 {selectedFile
                   ? `${(selectedFile.size / (1024 * 1024)).toFixed(1)} MB selected · Click to change`
-                  : `Up to 2 min · Max ${health.maxUploadMb || 60} MB · File upload only`}
+                  : `Up to ${maxVideoLabel} · Max ${health.maxUploadMb || 60} MB · File upload only`}
               </p>
             </div>
           </div>
@@ -656,17 +667,28 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
           </div>
         </div>
 
-        {/* Rights confirmation checkbox & errors */}
+        {/* Rights confirmation checkbox & review toggle */}
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3">
-          <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-300">
-            <input
-              type="checkbox"
-              checked={rightsConfirmed}
-              onChange={(e) => setRightsConfirmed(e.target.checked)}
-              className="h-4 w-4 rounded border-white/25 bg-[#0C112B] accent-[#2F5BFF]"
-            />
-            <span>I confirm I own or have permission to dub and process this video.</span>
-          </label>
+          <div className="flex flex-wrap items-center gap-4">
+            <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={rightsConfirmed}
+                onChange={(e) => setRightsConfirmed(e.target.checked)}
+                className="h-4 w-4 rounded border-white/25 bg-[#0C112B] accent-[#2F5BFF]"
+              />
+              <span>I confirm I own or have permission to dub and process this video.</span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={reviewBeforeVoice}
+                onChange={(e) => setReviewBeforeVoice(e.target.checked)}
+                className="h-4 w-4 rounded border-white/25 bg-[#0C112B] accent-[#19C6D1]"
+              />
+              <span>Review transcript &amp; translation before voicing</span>
+            </label>
+          </div>
           {uploadError && (
             <p role="alert" className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-300">
               <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
@@ -770,7 +792,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
                 onLoadedMetadata={(e) => {
                   const d = e.currentTarget.duration;
                   if (Number.isFinite(d) && d > 0) {
-                    setJob((prev) => ({ ...prev, duration: Math.min(d, 120) }));
+                    setJob((prev) => ({ ...prev, duration: Math.min(d, maxVideoSeconds) }));
                   }
                 }}
                 onEnded={() => setIsPlaying(false)}
@@ -870,6 +892,16 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
               CC
             </button>
 
+            {job.dubbedVideoUrl && (
+              <a
+                href={job.dubbedVideoUrl}
+                download={`${job.title}-${job.targetLang}.mp4`}
+                className="primary-btn inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-white"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                MP4
+              </a>
+            )}
             <button
               type="button"
               onClick={() =>
@@ -930,7 +962,15 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
                 }`}
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${redubbing ? 'animate-spin' : ''}`} aria-hidden="true" />
-                {redubbing ? 'Re-dubbing…' : dirtyTranscript ? 'Re-dub Changes' : 'Re-dub'}
+                {redubbing
+                  ? job.status === 'awaiting_review'
+                    ? 'Generating Voice & Video…'
+                    : 'Re-dubbing…'
+                  : job.status === 'awaiting_review'
+                  ? 'Generate Voice & Video'
+                  : dirtyTranscript
+                  ? 'Re-dub Changes'
+                  : 'Re-dub'}
               </button>
             </div>
           </div>

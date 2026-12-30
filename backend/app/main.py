@@ -14,7 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .config import settings
+from .config import SUPPORTED_LANGUAGES, settings
 from .db import (
     get_cached,
     get_daily_usage,
@@ -39,6 +39,7 @@ from .services.media import MediaError, probe_video_duration
 from .services.pipeline import (
     DailyCapExceeded,
     build_cache_key,
+    complete_voicing_pipeline,
     run_dubbing_pipeline,
     run_redub_pipeline,
 )
@@ -166,6 +167,7 @@ async def _process_job_background(
     target_lang: str,
     locked: List[str],
     is_mock: bool,
+    review_before_voice: bool = False,
 ) -> None:
     """Process a queued job in the background, persisting real step status."""
     job = load_job(job_id)
@@ -181,6 +183,7 @@ async def _process_job_background(
             job.segments = segments
             job.coverage = _compute_coverage(segments)
             job.dubbedAudioUrl = cached.get("dubbedAudioUrl")
+            job.dubbedVideoUrl = cached.get("dubbedVideoUrl")
             job.steps = [
                 PipelineStepState(
                     key=s.key,
@@ -241,6 +244,7 @@ async def _process_job_background(
             tokenize_fn=_tokenize,
             coverage_fn=_compute_coverage,
             save_fn=save_job,
+            review_before_voice=review_before_voice,
         )
     except Exception as exc:
         upload_path.unlink(missing_ok=True)
@@ -258,12 +262,21 @@ async def create_job(
     target_lang: str = Form("hi-IN"),
     locked_terms: str = Form("[]"),
     rights_confirmed: str = Form("false"),
+    review_before_voice: str = Form("false"),
 ):
     _check_rate_limit(request)
     cleanup_old_files()
 
     if rights_confirmed.lower() != "true":
         raise HTTPException(status_code=400, detail="Please confirm you have rights to process this video.")
+
+    if source_lang not in SUPPORTED_LANGUAGES or target_lang not in SUPPORTED_LANGUAGES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported language code. Supported: {', '.join(SUPPORTED_LANGUAGES)}.",
+        )
+
+    want_review = review_before_voice.strip().lower() in {"1", "true", "yes", "on"}
 
     ext = Path(file.filename or "").suffix.lower()
     if ext not in ALLOWED_EXTS:
@@ -356,6 +369,7 @@ async def create_job(
         target_lang,
         locked,
         is_mock,
+        want_review,
     )
     return job
 
@@ -383,12 +397,81 @@ def get_dubbed_audio(job_id: str):
     return FileResponse(str(audio_path), media_type="audio/wav", filename=f"{job_id}-dubbed.wav")
 
 
+@app.get("/api/jobs/{job_id}/dubbed-video")
+def get_dubbed_video(job_id: str):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job_id):
+        raise HTTPException(status_code=400, detail="Invalid job ID.")
+    outputs_root = settings.OUTPUTS_DIR.resolve()
+    video_path = (outputs_root / f"{job_id}_dubbed.mp4").resolve()
+    try:
+        video_path.relative_to(outputs_root)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Dubbed video not found.") from exc
+    if not video_path.is_file():
+        raise HTTPException(status_code=404, detail="Dubbed video not found or expired.")
+    return FileResponse(str(video_path), media_type="video/mp4", filename=f"{job_id}-dubbed.mp4")
+
+
+@app.post("/api/jobs/{job_id}/voice", response_model=DubJob)
+async def voice_reviewed_job(job_id: str, payload: RedubRequest, request: Request):
+    """Complete voicing, merging, and MP4 muxing after the user reviews edits."""
+    _check_rate_limit(request)
+    job = load_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found or expired.")
+    if payload.targetLang not in SUPPORTED_LANGUAGES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported language code. Supported: {', '.join(SUPPORTED_LANGUAGES)}.",
+        )
+    if job.mockMode or settings.MOCK_MODE or not settings.sarvam_configured:
+        raise HTTPException(
+            status_code=400,
+            detail="Voicing requires live mode with SARVAM_API_KEY configured.",
+        )
+
+    job.targetLang = payload.targetLang
+    job.lockedTerms = payload.lockedTerms
+    job.segments = payload.segments
+
+    # Locate retained original upload for MP4 muxing (if still on disk)
+    upload_path = None
+    for ext in ALLOWED_EXTS:
+        candidate = settings.UPLOADS_DIR / f"{job_id}{ext}"
+        if candidate.is_file():
+            upload_path = candidate
+            break
+
+    try:
+        updated = await complete_voicing_pipeline(
+            job=job,
+            segments=payload.segments,
+            upload_path=upload_path,
+            file_hash=None,
+            cache_key=None,
+            tokenize_fn=_tokenize,
+            coverage_fn=_compute_coverage,
+            save_fn=save_job,
+        )
+    except DailyCapExceeded as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    finally:
+        if upload_path:
+            upload_path.unlink(missing_ok=True)
+    return updated
+
+
 @app.post("/api/jobs/{job_id}/redub", response_model=DubJob)
 async def redub_job(job_id: str, payload: RedubRequest, request: Request):
     _check_rate_limit(request)
     job = load_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found or expired.")
+    if payload.targetLang not in SUPPORTED_LANGUAGES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported language code. Supported: {', '.join(SUPPORTED_LANGUAGES)}.",
+        )
 
     if job.mockMode or settings.MOCK_MODE or not settings.sarvam_configured:
         updated_segments = []

@@ -75,13 +75,14 @@ export interface DubJob {
   sourceLang: LanguageCode;
   targetLang: LanguageCode;
   mockMode: boolean;
-  status: 'uploading' | 'processing' | 'ready' | 'error' | 'expired';
+  status: 'uploading' | 'processing' | 'awaiting_review' | 'ready' | 'error' | 'expired';
   steps: PipelineStepState[];
   segments: TranscriptSegment[];
   lockedTerms: string[];
   coverage: CoverageStats;
   videoUrl?: string;
   dubbedAudioUrl?: string;
+  dubbedVideoUrl?: string;
   createdAt: string;
   expiresAt?: string;
   error?: string;

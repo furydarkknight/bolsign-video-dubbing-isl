@@ -235,3 +235,40 @@ def merge_segment_audios(
     if result.returncode != 0 or not out_wav_path.exists():
         raise MediaError(f"FFmpeg audio merge failed: {(result.stderr or '').strip()}")
     return out_wav_path
+
+
+def mux_audio_into_video(
+    original_video_path: Path, dubbed_wav_path: Path, out_mp4_path: Path
+) -> Path:
+    """Replace the video's audio track with the merged dubbed WAV, keeping video stream."""
+    ffmpeg = _require_ffmpeg()
+    out_mp4_path.parent.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(original_video_path),
+            "-i",
+            str(dubbed_wav_path),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-shortest",
+            str(out_mp4_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if result.returncode != 0 or not out_mp4_path.exists():
+        raise MediaError(f"FFmpeg video mux failed: {(result.stderr or '').strip()}")
+    return out_mp4_path

@@ -225,6 +225,10 @@ class TestFullPipelineAndRedub:
             out_wav.write_bytes(b"MERGED_WAV")
             return out_wav
 
+        def _fake_mux(video_path: Path, dubbed_wav: Path, out_mp4: Path):
+            out_mp4.write_bytes(b"MUXED_MP4")
+            return out_mp4
+
         stt = _FakeSTT(consume_paid_api_call)
         tr = _FakeTranslate(consume_paid_api_call)
         tts = _FakeTTS(consume_paid_api_call)
@@ -234,6 +238,7 @@ class TestFullPipelineAndRedub:
             patch("backend.app.services.pipeline.split_audio_chunks", side_effect=_fake_split),
             patch("backend.app.services.pipeline.fit_audio_to_duration", side_effect=_fake_fit),
             patch("backend.app.services.pipeline.merge_segment_audios", side_effect=_fake_merge),
+            patch("backend.app.services.pipeline.mux_audio_into_video", side_effect=_fake_mux),
         ):
             done_job = asyncio.run(
                 run_dubbing_pipeline(

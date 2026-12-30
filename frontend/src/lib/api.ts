@@ -55,6 +55,7 @@ export async function createBackendJob(params: {
   targetLang: LanguageCode;
   lockedTerms: string[];
   rightsConfirmed: boolean;
+  reviewBeforeVoice?: boolean;
 }): Promise<DubJob> {
   const form = new FormData();
   form.append('file', params.file);
@@ -62,11 +63,30 @@ export async function createBackendJob(params: {
   form.append('target_lang', params.targetLang);
   form.append('locked_terms', JSON.stringify(params.lockedTerms));
   form.append('rights_confirmed', String(params.rightsConfirmed));
+  form.append('review_before_voice', String(params.reviewBeforeVoice ?? true));
 
   const res = await fetch('/api/jobs', { method: 'POST', body: form });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Upload failed' }));
     throw new Error(err.detail || 'Upload failed');
+  }
+  return res.json();
+}
+
+export async function voiceReviewedJob(
+  jobId: string,
+  segments: TranscriptSegment[],
+  targetLang: LanguageCode,
+  lockedTerms: string[]
+): Promise<DubJob> {
+  const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/voice`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ segments, targetLang, lockedTerms }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Voicing failed' }));
+    throw new Error(err.detail || 'Voicing failed');
   }
   return res.json();
 }

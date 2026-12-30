@@ -12,6 +12,7 @@ from .media import (
     extract_audio_wav,
     fit_audio_to_duration,
     merge_segment_audios,
+    mux_audio_into_video,
     split_audio_chunks,
 )
 
@@ -76,8 +77,13 @@ async def run_dubbing_pipeline(
     stt: Optional[STTProvider] = None,
     translator: Optional[TranslateProvider] = None,
     tts: Optional[TTSProvider] = None,
+    review_before_voice: bool = False,
 ) -> DubJob:
-    """Execute the full live dubbing pipeline: extract -> split -> STT -> translate -> TTS -> fit -> merge -> signs."""
+    """Execute the full live dubbing pipeline.
+
+    When review_before_voice=True, pauses after translate with status='awaiting_review'
+    so the user can edit sourceText/translatedText before voicing runs.
+    """
     if stt is None or translator is None or tts is None:
         d_stt, d_tr, d_tts = get_sarvam_providers()
         stt = stt or d_stt
@@ -87,16 +93,19 @@ async def run_dubbing_pipeline(
     work_dir = settings.CACHE_DIR / f"work-{job.id}"
     work_dir.mkdir(parents=True, exist_ok=True)
     current_step = "extract"
+    keep_upload = False
 
     try:
-        # 1. Extract audio & split to fit Sarvam 30s REST limit
+        # 1. Extract audio & split to fit Sarvam 30s REST limit (scalable via STT_CHUNK_SECONDS)
         _set_step(job, "extract", "running", "Extracting audio with FFmpeg")
         save_fn(job, file_hash)
 
         full_wav = work_dir / "full.wav"
         extract_audio_wav(upload_path, full_wav)
         chunks_dir = work_dir / "chunks"
-        chunks = split_audio_chunks(full_wav, chunks_dir, max_chunk_seconds=28.0)
+        chunks = split_audio_chunks(
+            full_wav, chunks_dir, max_chunk_seconds=settings.STT_CHUNK_SECONDS
+        )
         _set_step(job, "extract", "done", f"{len(chunks)} audio chunk(s)")
         save_fn(job, file_hash)
 
@@ -150,10 +159,72 @@ async def run_dubbing_pipeline(
                 )
             )
         _set_step(job, "translate", "done", f"{len(segments)} segment(s)")
+        for seg in segments:
+            seg.words = tokenize_fn(seg.sourceText, seg.start, seg.end, job.lockedTerms)
+        job.segments = segments
+        job.coverage = coverage_fn(segments)
         save_fn(job, file_hash)
 
+        # Pause here if user wants to review & edit transcript/translation before voicing
+        if review_before_voice:
+            keep_upload = True
+            _set_step(job, "voice", "pending", "Waiting for review")
+            _set_step(job, "merge", "pending", "Waiting for review")
+            _set_step(job, "signs", "done", f"{job.coverage.total} word(s)")
+            job.status = "awaiting_review"
+            job.notice = (
+                "Transcript and translation are ready for review. Edit any text below, "
+                "then click 'Generate Voice & Video' to create the dubbed audio and MP4."
+            )
+            save_fn(job, file_hash)
+            return job
+
+        return await complete_voicing_pipeline(
+            job=job,
+            segments=segments,
+            upload_path=upload_path,
+            file_hash=file_hash,
+            cache_key=cache_key,
+            tokenize_fn=tokenize_fn,
+            coverage_fn=coverage_fn,
+            save_fn=save_fn,
+            tts=tts,
+        )
+
+    except Exception as exc:
+        job.status = "error"
+        job.error = str(exc) or "Dubbing pipeline failed."
+        _set_step(job, current_step, "error", job.error)
+        save_fn(job, file_hash)
+        return job
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        if not keep_upload:
+            upload_path.unlink(missing_ok=True)
+
+
+async def complete_voicing_pipeline(
+    job: DubJob,
+    segments: List[TranscriptSegment],
+    upload_path: Optional[Path],
+    file_hash: Optional[str],
+    cache_key: Optional[str],
+    tokenize_fn: Callable[[str, float, float, List[str]], list],
+    coverage_fn: Callable[[List[TranscriptSegment]], CoverageStats],
+    save_fn: Callable[[DubJob, Optional[str]], None],
+    tts: Optional[TTSProvider] = None,
+) -> DubJob:
+    """Run TTS synthesis, timing fit, audio merge, optional MP4 mux, and sign tokenization."""
+    if tts is None:
+        _, _, d_tts = get_sarvam_providers()
+        tts = d_tts
+
+    work_dir = settings.CACHE_DIR / f"voice-{job.id}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    current_step = "voice"
+
+    try:
         # 4. Synthesize TTS speech & fit to segment timing
-        current_step = "voice"
         _set_step(job, "voice", "running", "Synthesizing speech")
         save_fn(job, file_hash)
 
@@ -171,7 +242,7 @@ async def run_dubbing_pipeline(
         _set_step(job, "voice", "done", f"{len(fitted_wavs)} clip(s)")
         save_fn(job, file_hash)
 
-        # 5. Merge fitted segments into dubbed WAV output
+        # 5. Merge fitted segments into dubbed WAV and mux into MP4 video if source exists
         current_step = "merge"
         _set_step(job, "merge", "running", "Merging dubbed audio")
         save_fn(job, file_hash)
@@ -180,7 +251,14 @@ async def run_dubbing_pipeline(
         out_wav = settings.OUTPUTS_DIR / f"{job.id}.wav"
         merge_segment_audios(fitted_wavs, total_dur, out_wav)
         job.dubbedAudioUrl = f"/api/jobs/{job.id}/dubbed-audio"
-        _set_step(job, "merge", "done", "Dubbed audio ready")
+
+        if upload_path and upload_path.exists():
+            out_mp4 = settings.OUTPUTS_DIR / f"{job.id}_dubbed.mp4"
+            mux_audio_into_video(upload_path, out_wav, out_mp4)
+            job.dubbedVideoUrl = f"/api/jobs/{job.id}/dubbed-video"
+            _set_step(job, "merge", "done", "Dubbed audio & MP4 ready")
+        else:
+            _set_step(job, "merge", "done", "Dubbed audio ready")
         save_fn(job, file_hash)
 
         # 6. Prepare ISL vocabulary tokens & coverage
@@ -195,26 +273,27 @@ async def run_dubbing_pipeline(
         _set_step(job, "signs", "done", f"{job.coverage.total} word(s)")
 
         job.status = "ready"
-        job.notice = "Live dubbing complete. Download your SRT captions before temporary storage expires."
-        set_cached(
-            cache_key,
-            {
-                "segments": [s.model_dump() for s in segments],
-                "dubbedAudioUrl": job.dubbedAudioUrl,
-            },
-        )
+        job.notice = "Live dubbing complete. Download your dubbed video and SRT captions before temporary storage expires."
+        if cache_key:
+            set_cached(
+                cache_key,
+                {
+                    "segments": [s.model_dump() for s in segments],
+                    "dubbedAudioUrl": job.dubbedAudioUrl,
+                    "dubbedVideoUrl": job.dubbedVideoUrl,
+                },
+            )
         save_fn(job, file_hash)
         return job
 
     except Exception as exc:
         job.status = "error"
-        job.error = str(exc) or "Dubbing pipeline failed."
+        job.error = str(exc) or "Voicing/merge pipeline failed."
         _set_step(job, current_step, "error", job.error)
         save_fn(job, file_hash)
         return job
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
-        upload_path.unlink(missing_ok=True)
 
 
 async def run_redub_pipeline(
