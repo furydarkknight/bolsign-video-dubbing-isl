@@ -20,10 +20,10 @@ backend/venv/
 *.egg-info/
 
 # Runtime data (temporary on Render free tier)
-data/
-uploads/
-outputs/
-cache/
+/data/
+/uploads/
+/outputs/
+/cache/
 *.db
 *.sqlite
 *.sqlite3
