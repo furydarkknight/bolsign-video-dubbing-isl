@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import re
 import time
 import uuid
@@ -75,6 +76,13 @@ from .services.tokenizer import (
     compute_coverage as _compute_coverage,
     tokenize_text as _tokenize,
 )
+
+logger = logging.getLogger("bolsign")
+if not logger.handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
 
 app = FastAPI(title="BolSign API", version="0.1.0")
 
@@ -475,6 +483,7 @@ async def _process_job_background(
             result.notice = f"Refunded {result.creditsCharged} credit(s) because processing failed."
             save_job(result, file_hash=file_hash)
     except Exception as exc:
+        logger.exception("Unhandled background job error for job_id=%s", job_id)
         upload_path.unlink(missing_ok=True)
         job.status = "error"
         job.error = str(exc) or "Unexpected background processing error."
