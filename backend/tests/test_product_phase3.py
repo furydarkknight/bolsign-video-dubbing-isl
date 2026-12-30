@@ -34,7 +34,7 @@ def isolated_env(tmp_path, monkeypatch):
     monkeypatch.setattr(config.settings, "NEW_USER_FREE_CREDITS", 3)
     monkeypatch.setattr(config.settings, "CREDITS_PER_MINUTE", 1)
     monkeypatch.setattr(config.settings, "DAILY_SPEND_CAP_CREDITS", 10)
-    monkeypatch.setattr(config.settings, "DAILY_API_CAP", 25)
+    monkeypatch.setattr(config.settings, "DAILY_API_CAP", 250)
     monkeypatch.setattr(config.settings, "MAX_UPLOAD_MB", 5)
     monkeypatch.setattr(config.settings, "MAX_VIDEO_SECONDS", 120)
     monkeypatch.setattr(config.settings, "RATE_LIMIT_PER_MIN", 100)

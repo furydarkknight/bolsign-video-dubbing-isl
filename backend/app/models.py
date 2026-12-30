@@ -47,6 +47,8 @@ class DubJob(BaseModel):
     id: str
     userId: Optional[str] = None
     creditsCharged: int = 0
+    redubCount: int = 0
+    mediaVersion: int = 0
     title: str
     filename: str
     duration: float = 0.0

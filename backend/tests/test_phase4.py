@@ -181,9 +181,13 @@ class TestEndToEndMockedSarvam:
             patch("backend.app.services.pipeline.mux_audio_into_video", side_effect=_fake_mux),
             patch("backend.app.providers.sarvam.httpx.AsyncClient", return_value=mock_client),
         ):
+            reg = client.post("/api/auth/register", json={"email": "e2e@example.com", "password": "password123"}).json()
+            headers = {"Authorization": f"Bearer {reg['token']}"}
+
             # 1. Upload & queue job
             create_res = client.post(
                 "/api/jobs",
+                headers=headers,
                 files={"file": ("lecture.mp4", io.BytesIO(b"video-data"), "video/mp4")},
                 data={
                     "source_lang": "en-IN",
@@ -196,13 +200,13 @@ class TestEndToEndMockedSarvam:
             job_id = create_res.json()["id"]
 
             # 2. Fetch completed job
-            job_res = client.get(f"/api/jobs/{job_id}")
+            job_res = client.get(f"/api/jobs/{job_id}", headers=headers)
             assert job_res.status_code == 200
             job = job_res.json()
             assert job["status"] == "ready"
             assert all(s["status"] == "done" for s in job["steps"])
             assert len(job["segments"]) == 2
-            assert job["dubbedAudioUrl"] == f"/api/jobs/{job_id}/dubbed-audio"
+            assert job["dubbedAudioUrl"].startswith(f"/api/jobs/{job_id}/dubbed-audio")
             assert "array" in job["segments"][0]["translatedText"]
             assert "__LOCK_" not in job["segments"][0]["translatedText"]
 
@@ -210,14 +214,14 @@ class TestEndToEndMockedSarvam:
             assert (stt_hits, tr_hits, tts_hits) == (1, 2, 2)
             assert db.get_daily_usage() == 5
 
-            # 3. Download real dubbed WAV
-            audio_res = client.get(job["dubbedAudioUrl"])
+            # 3. Download real dubbed WAV (authenticated)
+            audio_res = client.get(job["dubbedAudioUrl"], headers=headers)
             assert audio_res.status_code == 200
             assert audio_res.headers["content-type"].startswith("audio/wav")
             assert audio_res.content == b"WAV-1|WAV-2"
 
             # 4. Ask the Video uses the real transcribed segment
-            ask_res = client.post(f"/api/jobs/{job_id}/ask", json={"question": "What does a pointer hold?"})
+            ask_res = client.post(f"/api/jobs/{job_id}/ask", headers=headers, json={"question": "What does a pointer hold?"})
             assert ask_res.status_code == 200
             ask_data = ask_res.json()
             assert ask_data["found"] is True
@@ -228,6 +232,7 @@ class TestEndToEndMockedSarvam:
             edited_segs[1] = {**edited_segs[1], "sourceText": "A pointer stores a memory reference."}
             redub_res = client.post(
                 f"/api/jobs/{job_id}/redub",
+                headers=headers,
                 json={
                     "segments": edited_segs,
                     "targetLang": "hi-IN",
@@ -237,5 +242,5 @@ class TestEndToEndMockedSarvam:
             assert redub_res.status_code == 200
             assert (stt_hits, tr_hits, tts_hits) == (1, 3, 3)
             assert db.get_daily_usage() == 7
-            redub_audio = client.get(job["dubbedAudioUrl"])
+            redub_audio = client.get(redub_res.json()["dubbedAudioUrl"], headers=headers)
             assert redub_audio.content == b"WAV-1|WAV-3"

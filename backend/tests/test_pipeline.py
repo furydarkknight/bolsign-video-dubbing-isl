@@ -317,10 +317,10 @@ class TestFullPipelineAndRedub:
         assert len(done_job.segments) == 2
         assert done_job.segments[0].start == 0.0
         assert done_job.segments[1].start == 28.0
-        assert done_job.dubbedAudioUrl == "/api/jobs/job1/dubbed-audio"
+        assert done_job.dubbedAudioUrl == "/api/jobs/job1/dubbed-audio?v=1"
         # 2 STT chunks + 2 translate + 2 TTS = 6 paid API calls counted!
         assert db.get_daily_usage() == 6
-        assert not upload_path.exists()
+        assert upload_path.exists()  # kept on disk until job expiration so re-dub can rebuild MP4
         assert db.get_cached(cache_key) is not None
 
         # Verify dubbed-audio endpoint serves the real WAV file

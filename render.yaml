@@ -2,22 +2,40 @@ services:
   - type: web
     name: bolsign-video-dubbing-isl
     runtime: docker
-    plan: free
+    plan: starter
     region: singapore
     healthCheckPath: /health
+    disk:
+      name: bolsign-data
+      mountPath: /var/data
+      sizeGB: 1
     envVars:
       - key: MOCK_MODE
         value: "true"
       - key: PORT
         value: "10000"
+      - key: DATA_DIR
+        value: /var/data
       - key: MAX_UPLOAD_MB
         value: "60"
       - key: MAX_VIDEO_SECONDS
         value: "120"
+      - key: STT_CHUNK_SECONDS
+        value: "28"
       - key: JOB_RETENTION_MINUTES
         value: "45"
       - key: DAILY_API_CAP
-        value: "25"
+        value: "250"
+      - key: DAILY_SPEND_CAP_CREDITS
+        value: "100"
+      - key: MAX_REDUBS_PER_JOB
+        value: "3"
+      - key: CREDITS_PER_MINUTE
+        value: "1"
+      - key: NEW_USER_FREE_CREDITS
+        value: "3"
+      - key: AUTH_REQUIRED
+        value: "false"
       - key: TRUSTED_PROXY_HOPS
         value: "1"
       - key: STT_PROVIDER
@@ -27,4 +45,10 @@ services:
       - key: TTS_PROVIDER
         value: sarvam
       - key: SARVAM_API_KEY
+        sync: false
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
         sync: false

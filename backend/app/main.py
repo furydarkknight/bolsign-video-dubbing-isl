@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import logging
@@ -64,10 +65,13 @@ from .services.payments import (
 )
 from .services.pipeline import (
     DailyCapExceeded,
+    SegmentValidationError,
     build_cache_key,
     complete_voicing_pipeline,
+    estimate_job_api_calls,
     run_dubbing_pipeline,
     run_redub_pipeline,
+    validate_segments,
 )
 from .services.qa import answer_from_transcript
 from .services.tokenizer import (
@@ -177,11 +181,13 @@ def health():
         "sarvamConfigured": settings.sarvam_configured,
         "razorpayConfigured": settings.razorpay_configured,
         "dailyApiRemaining": max(0, settings.DAILY_API_CAP - used),
+        "dailyApiCap": settings.DAILY_API_CAP,
+        "maxRedubsPerJob": settings.MAX_REDUBS_PER_JOB,
         "dailySpendCredits": spend,
         "dailySpendCapCredits": settings.DAILY_SPEND_CAP_CREDITS,
         "creditsPerMinute": settings.CREDITS_PER_MINUTE,
         "newUserFreeCredits": settings.NEW_USER_FREE_CREDITS,
-        "authRequired": settings.AUTH_REQUIRED,
+        "authRequired": bool(settings.AUTH_REQUIRED or (not settings.MOCK_MODE and settings.sarvam_configured)),
         "maxUploadMb": settings.MAX_UPLOAD_MB,
         "maxVideoSeconds": settings.MAX_VIDEO_SECONDS,
     }
@@ -407,23 +413,27 @@ async def _process_job_background(
     try:
         cached = get_cached(cache_key)
         if cached:
-            upload_path.unlink(missing_ok=True)
+            # Never reuse another job's file URLs! Only restore transcript segments.
             segments = [TranscriptSegment(**s) for s in cached["segments"]]
             job.segments = segments
             job.coverage = _compute_coverage(segments)
-            job.dubbedAudioUrl = cached.get("dubbedAudioUrl")
-            job.dubbedVideoUrl = cached.get("dubbedVideoUrl")
+            job.dubbedAudioUrl = None
+            job.dubbedVideoUrl = None
             job.steps = [
                 PipelineStepState(
                     key=s.key,
                     label=s.label,
-                    status="done",
-                    detail="Loaded from cache",
+                    status="done" if s.key in {"extract", "transcribe", "translate", "signs"} else "pending",
+                    detail=(
+                        "Transcript loaded from cache"
+                        if s.key in {"extract", "transcribe", "translate", "signs"}
+                        else "Click Generate Voice & Video to create your own media"
+                    ),
                 )
                 for s in job.steps
             ]
-            job.status = "ready"
-            job.notice = "Loaded from cache (no duplicate API cost)."
+            job.status = "awaiting_review" if not is_mock else "ready"
+            job.notice = "Transcript loaded from cache (no duplicate STT/translation cost). No other job's media URLs were reused."
             save_job(job, file_hash=file_hash)
             return
 
@@ -507,7 +517,9 @@ async def create_job(
     _check_rate_limit(request)
     cleanup_old_files()
 
-    current_user = require_user(request) if settings.AUTH_REQUIRED else get_optional_user(request)
+    is_mock = settings.MOCK_MODE or not settings.sarvam_configured
+    require_auth_now = bool(settings.AUTH_REQUIRED or not is_mock)
+    current_user = require_user(request) if require_auth_now else get_optional_user(request)
 
     if rights_confirmed.lower() != "true":
         raise HTTPException(status_code=400, detail="Please confirm you have rights to process this video.")
@@ -563,10 +575,9 @@ async def create_job(
         upload_path.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
-    # Enforce MAX_VIDEO_SECONDS on the server with ffprobe
-    is_mock = settings.MOCK_MODE or not settings.sarvam_configured
+    # Enforce MAX_VIDEO_SECONDS on the server with ffprobe (non-blocking)
     try:
-        duration = probe_video_duration(upload_path, required=not is_mock)
+        duration = await asyncio.to_thread(probe_video_duration, upload_path, not is_mock)
     except MediaError as exc:
         upload_path.unlink(missing_ok=True)
         status_code = 503 if "not available" in str(exc).lower() else 400
@@ -582,10 +593,17 @@ async def create_job(
     file_hash = hasher.hexdigest()
     cache_key = build_cache_key(file_hash, source_lang, target_lang, locked)
 
-    # Calculate and charge credits for signed-in users on non-mock jobs (cache hits are free)
+    # Check estimated daily API cap & spending limit BEFORE starting live job
     credits_charged = 0
     user_id = current_user["id"] if current_user else None
     if not is_mock and not get_cached(cache_key):
+        est_calls = estimate_job_api_calls(duration if duration is not None else 60.0)
+        if get_daily_usage() + est_calls > settings.DAILY_API_CAP:
+            upload_path.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=429,
+                detail=f"Daily paid API cap reached (need ~{est_calls} calls, {max(0, settings.DAILY_API_CAP - get_daily_usage())} remaining).",
+            )
         cost = calculate_job_credits(duration if duration is not None else 60.0)
         if get_daily_spend_credits() + cost > settings.DAILY_SPEND_CAP_CREDITS:
             upload_path.unlink(missing_ok=True)
@@ -683,6 +701,14 @@ def get_dubbed_video(job_id: str, request: Request):
     return FileResponse(str(video_path), media_type="video/mp4", filename=f"{job_id}-dubbed.mp4")
 
 
+def _find_job_upload(job_id: str) -> Path | None:
+    for ext in ALLOWED_EXTS:
+        candidate = settings.UPLOADS_DIR / f"{job_id}{ext}"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 @app.post("/api/jobs/{job_id}/voice", response_model=DubJob)
 async def voice_reviewed_job(job_id: str, payload: RedubRequest, request: Request):
     """Complete voicing, merging, and MP4 muxing after the user reviews edits."""
@@ -702,17 +728,21 @@ async def voice_reviewed_job(job_id: str, payload: RedubRequest, request: Reques
             detail="Voicing requires live mode with SARVAM_API_KEY configured.",
         )
 
+    try:
+        validate_segments(payload.segments, job.duration)
+    except SegmentValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    prev_segments = list(job.segments)
+    prev_target_lang = job.targetLang
+    prev_locked_terms = list(job.lockedTerms)
+
     job.targetLang = payload.targetLang
     job.lockedTerms = payload.lockedTerms
     job.segments = payload.segments
 
-    # Locate retained original upload for MP4 muxing (if still on disk)
-    upload_path = None
-    for ext in ALLOWED_EXTS:
-        candidate = settings.UPLOADS_DIR / f"{job_id}{ext}"
-        if candidate.is_file():
-            upload_path = candidate
-            break
+    # Locate retained original upload for MP4 muxing (kept until job expires)
+    upload_path = _find_job_upload(job_id)
 
     try:
         updated = await complete_voicing_pipeline(
@@ -724,12 +754,22 @@ async def voice_reviewed_job(job_id: str, payload: RedubRequest, request: Reques
             tokenize_fn=_tokenize,
             coverage_fn=_compute_coverage,
             save_fn=save_job,
+            previous_segments=prev_segments,
+            previous_target_lang=prev_target_lang,
+            previous_locked_terms=prev_locked_terms,
+            allow_retry_on_error=True,
         )
     except DailyCapExceeded as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
-    finally:
-        if upload_path:
-            upload_path.unlink(missing_ok=True)
+
+    if updated.error and updated.status == "awaiting_review":
+        if updated.userId and updated.creditsCharged > 0:
+            refund_job_credits(updated.userId, updated.id, updated.creditsCharged)
+            updated.notice = (
+                f"Voicing failed ({updated.error}). Refunded {updated.creditsCharged} credit(s). "
+                "Your edits and video are preserved—you can retry."
+            )
+            save_job(updated)
     return updated
 
 
@@ -746,6 +786,11 @@ async def redub_job(job_id: str, payload: RedubRequest, request: Request):
             detail=f"Unsupported language code. Supported: {', '.join(SUPPORTED_LANGUAGES)}.",
         )
 
+    try:
+        validate_segments(payload.segments, job.duration)
+    except SegmentValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     if job.mockMode or settings.MOCK_MODE or not settings.sarvam_configured:
         updated_segments = []
         for seg in payload.segments:
@@ -759,6 +804,13 @@ async def redub_job(job_id: str, payload: RedubRequest, request: Request):
         save_job(job)
         return job
 
+    if job.redubCount >= settings.MAX_REDUBS_PER_JOB:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Re-dub limit reached ({settings.MAX_REDUBS_PER_JOB} per job). Please start a new job for further changes.",
+        )
+
+    upload_path = _find_job_upload(job_id)
     try:
         job, _, _ = await run_redub_pipeline(
             job=job,
@@ -767,6 +819,7 @@ async def redub_job(job_id: str, payload: RedubRequest, request: Request):
             locked_terms=payload.lockedTerms,
             tokenize_fn=_tokenize,
             coverage_fn=_compute_coverage,
+            upload_path=upload_path,
         )
     except DailyCapExceeded as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc

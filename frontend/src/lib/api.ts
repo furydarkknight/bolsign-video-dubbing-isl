@@ -58,6 +58,8 @@ export interface BackendHealth {
   sarvamConfigured: boolean;
   razorpayConfigured?: boolean;
   dailyApiRemaining: number;
+  dailyApiCap?: number;
+  maxRedubsPerJob?: number;
   dailySpendCredits?: number;
   dailySpendCapCredits?: number;
   creditsPerMinute?: number;
@@ -103,7 +105,11 @@ export async function logoutUser(): Promise<void> {
   setAuthToken(null);
 }
 
-export async function fetchMe(): Promise<{ user: AuthUser; credits: number; ledger: Array<{ id: number; delta: number; reason: string; refId?: string; createdAt: string }> } | null> {
+export async function fetchMe(): Promise<{
+  user: AuthUser;
+  credits: number;
+  ledger: Array<{ id: number; delta: number; reason: string; refId?: string; createdAt: string }>;
+} | null> {
   const token = getAuthToken();
   if (!token) return null;
   const res = await fetch('/api/auth/me', { headers: authHeaders() });
@@ -151,6 +157,34 @@ export async function createCreditOrder(): Promise<{
     throw new Error(err.detail || 'Order creation failed');
   }
   return res.json();
+}
+
+export async function verifyCreditPayment(params: {
+  razorpay_order_id: string;
+  razorpay_payment_id: string;
+  razorpay_signature: string;
+}): Promise<{ ok: boolean; credited: boolean; balance: number }> {
+  const res = await fetch('/api/payments/razorpay/verify', {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(params),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Payment verification failed' }));
+    throw new Error(err.detail || 'Payment verification failed');
+  }
+  return res.json();
+}
+
+/** Fetch a protected audio/video endpoint with Authorization header and return a Blob URL. */
+export async function fetchAuthedBlobUrl(url: string): Promise<string> {
+  const res = await fetch(url, { headers: authHeaders() });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Failed to load media' }));
+    throw new Error(err.detail || 'Failed to load media');
+  }
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
 }
 
 export async function fetchHealth(): Promise<BackendHealth> {

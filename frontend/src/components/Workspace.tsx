@@ -36,13 +36,19 @@ import {
   tokenizeSegmentWords,
 } from '../data/mockDemo';
 import { ISLAvatarPanel } from './ISLAvatarPanel';
+import { AuthCreditsBar } from './AuthCreditsBar';
 import { downloadSRT, formatTimeShort } from '../lib/srt';
 import {
   askVideoBackend,
+  AuthUser,
   BackendHealth,
   createBackendJob,
+  fetchAuthedBlobUrl,
   fetchBackendJob,
   fetchLexicon,
+  fetchMe,
+  fetchPricing,
+  PricingInfo,
   redubBackendJob,
   voiceReviewedJob,
 } from '../lib/api';
@@ -103,8 +109,77 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
   const [redubError, setRedubError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const objectUrlRef = useRef<string | null>(null);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [credits, setCredits] = useState(0);
+  const [pricing, setPricing] = useState<PricingInfo | null>(null);
+  const [dubbedAudioBlobUrl, setDubbedAudioBlobUrl] = useState<string | null>(null);
+  const [dubbedVideoBlobUrl, setDubbedVideoBlobUrl] = useState<string | null>(null);
 
   const isSampleJob = job.id === SAMPLE_JOB_ID;
+  const authRequired = Boolean(health.authRequired || !health.mockMode);
+
+  // Load current user, credit balance, and pricing on mount
+  useEffect(() => {
+    if (!health.online) return;
+    fetchPricing().then((p) => p && setPricing(p));
+    fetchMe().then((me) => {
+      if (me) {
+        setAuthUser(me.user);
+        setCredits(me.credits);
+      }
+    });
+  }, [health.online]);
+
+  // Fetch protected dubbed audio & MP4 with Authorization header -> Blob URLs
+  useEffect(() => {
+    let cancelled = false;
+    let createdAudio: string | null = null;
+    if (job.dubbedAudioUrl) {
+      fetchAuthedBlobUrl(job.dubbedAudioUrl)
+        .then((u) => {
+          if (cancelled) {
+            URL.revokeObjectURL(u);
+          } else {
+            createdAudio = u;
+            setDubbedAudioBlobUrl(u);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setDubbedAudioBlobUrl(null);
+        });
+    } else {
+      setDubbedAudioBlobUrl(null);
+    }
+    return () => {
+      cancelled = true;
+      if (createdAudio) URL.revokeObjectURL(createdAudio);
+    };
+  }, [job.dubbedAudioUrl]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let createdVideo: string | null = null;
+    if (job.dubbedVideoUrl) {
+      fetchAuthedBlobUrl(job.dubbedVideoUrl)
+        .then((u) => {
+          if (cancelled) {
+            URL.revokeObjectURL(u);
+          } else {
+            createdVideo = u;
+            setDubbedVideoBlobUrl(u);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setDubbedVideoBlobUrl(null);
+        });
+    } else {
+      setDubbedVideoBlobUrl(null);
+    }
+    return () => {
+      cancelled = true;
+      if (createdVideo) URL.revokeObjectURL(createdVideo);
+    };
+  }, [job.dubbedVideoUrl]);
 
   // Clean up any created object URL on unmount
   useEffect(() => {
@@ -529,6 +604,21 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
         </div>
       </div>
 
+      {/* Accounts, Credits & Razorpay Test Checkout */}
+      {health.online && (
+        <AuthCreditsBar
+          user={authUser}
+          credits={credits}
+          pricing={pricing}
+          authRequired={authRequired}
+          onAuthChange={(u, c) => {
+            setAuthUser(u);
+            setCredits(c);
+          }}
+          onCreditsChange={setCredits}
+        />
+      )}
+
       {/* Error banner */}
       {job.error && (
         <div role="alert" className="mb-4 flex items-start gap-2.5 rounded-xl border border-rose-400/35 bg-rose-400/10 px-4 py-3 text-xs text-rose-100">
@@ -776,10 +866,10 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
 
           {/* Player Viewport */}
           <div className="relative flex min-h-[290px] flex-col justify-between overflow-hidden rounded-xl border border-white/10 bg-gradient-to-br from-[#0D1438] via-[#080C22] to-[#130A2B] sm:min-h-[340px]">
-            {job.dubbedAudioUrl && (
+            {dubbedAudioBlobUrl && (
               <audio
                 ref={dubbedAudioRef}
-                src={job.dubbedAudioUrl}
+                src={dubbedAudioBlobUrl}
                 preload="auto"
                 className="sr-only"
               />
@@ -892,9 +982,9 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
               CC
             </button>
 
-            {job.dubbedVideoUrl && (
+            {(dubbedVideoBlobUrl || job.dubbedVideoUrl) && (
               <a
-                href={job.dubbedVideoUrl}
+                href={dubbedVideoBlobUrl ?? job.dubbedVideoUrl}
                 download={`${job.title}-${job.targetLang}.mp4`}
                 className="primary-btn inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-white"
               >

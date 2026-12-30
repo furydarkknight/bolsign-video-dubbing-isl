@@ -99,8 +99,11 @@ class TestAll11Languages:
             patch("backend.app.services.pipeline.mux_audio_into_video", side_effect=_fake_mux),
             patch("backend.app.providers.sarvam.httpx.AsyncClient", return_value=mock_client),
         ):
+            reg = client.post("/api/auth/register", json={"email": f"{target_lang}@example.com", "password": "password123"}).json()
+            headers = {"Authorization": f"Bearer {reg['token']}"}
             res = client.post(
                 "/api/jobs",
+                headers=headers,
                 files={"file": ("clip.mp4", io.BytesIO(f"v-{target_lang}".encode()), "video/mp4")},
                 data={
                     "source_lang": "en-IN",
@@ -109,15 +112,17 @@ class TestAll11Languages:
                 },
             )
             assert res.status_code == 202
-            job = client.get(f"/api/jobs/{res.json()['id']}").json()
+            job = client.get(f"/api/jobs/{res.json()['id']}", headers=headers).json()
             assert job["status"] == "ready"
             assert job["targetLang"] == target_lang
-            assert job["dubbedVideoUrl"] == f"/api/jobs/{job['id']}/dubbed-video"
+            assert job["dubbedVideoUrl"].startswith(f"/api/jobs/{job['id']}/dubbed-video")
 
     def test_rejects_unsupported_language_code(self, isolated_env):
         client = TestClient(main.app)
+        reg = client.post("/api/auth/register", json={"email": "badlang@example.com", "password": "password123"}).json()
         res = client.post(
             "/api/jobs",
+            headers={"Authorization": f"Bearer {reg['token']}"},
             files={"file": ("clip.mp4", io.BytesIO(b"video"), "video/mp4")},
             data={"source_lang": "en-IN", "target_lang": "xx-YY", "rights_confirmed": "true"},
         )
@@ -181,8 +186,11 @@ class TestReviewBeforeVoiceAndDubbedVideo:
             patch("backend.app.services.pipeline.mux_audio_into_video", side_effect=_fake_mux),
             patch("backend.app.providers.sarvam.httpx.AsyncClient", return_value=mock_client),
         ):
+            reg = client.post("/api/auth/register", json={"email": "rev@example.com", "password": "password123"}).json()
+            headers = {"Authorization": f"Bearer {reg['token']}"}
             res = client.post(
                 "/api/jobs",
+                headers=headers,
                 files={"file": ("review.mp4", io.BytesIO(b"video-data"), "video/mp4")},
                 data={
                     "source_lang": "en-IN",
@@ -195,7 +203,7 @@ class TestReviewBeforeVoiceAndDubbedVideo:
             job_id = res.json()["id"]
 
             # Stage 1: paused at awaiting_review; TTS NOT called yet!
-            paused = client.get(f"/api/jobs/{job_id}").json()
+            paused = client.get(f"/api/jobs/{job_id}", headers=headers).json()
             assert paused["status"] == "awaiting_review"
             assert tts_inputs == []
             step_map = {s["key"]: s["status"] for s in paused["steps"]}
@@ -210,23 +218,24 @@ class TestReviewBeforeVoiceAndDubbedVideo:
             edited[0] = {**edited[0], "translatedText": "संपादित array पाठ"}
             voice_res = client.post(
                 f"/api/jobs/{job_id}/voice",
+                headers=headers,
                 json={"segments": edited, "targetLang": "hi-IN", "lockedTerms": ["array"]},
             )
             assert voice_res.status_code == 200
             done = voice_res.json()
             assert done["status"] == "ready"
             assert tts_inputs == ["संपादित array पाठ"]
-            assert done["dubbedVideoUrl"] == f"/api/jobs/{job_id}/dubbed-video"
+            assert done["dubbedVideoUrl"].startswith(f"/api/jobs/{job_id}/dubbed-video")
             assert all(s["status"] == "done" for s in done["steps"])
 
-            # Verify MP4 download endpoint
-            mp4 = client.get(done["dubbedVideoUrl"])
+            # Verify MP4 download endpoint (authenticated)
+            mp4 = client.get(done["dubbedVideoUrl"], headers=headers)
             assert mp4.status_code == 200
             assert mp4.headers["content-type"].startswith("video/mp4")
             assert mp4.content == b"MUXED_MP4_BYTES"
 
-            # Source upload cleaned up after muxing
-            assert list(isolated_env["uploads"].iterdir()) == []
+            # Source upload kept until job expiration so re-dub can rebuild MP4
+            assert len(list(isolated_env["uploads"].iterdir())) == 1
 
     def test_dubbed_video_endpoint_validates_id_and_404(self, isolated_env):
         client = TestClient(main.app)

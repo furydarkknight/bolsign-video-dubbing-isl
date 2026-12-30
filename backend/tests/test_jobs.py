@@ -97,17 +97,16 @@ class TestBackgroundJobs:
         db.increment_daily_usage()
 
         client = TestClient(main.app)
+        reg = client.post("/api/auth/register", json={"email": "cap@example.com", "password": "password123"}).json()
         with patch("backend.app.main.probe_video_duration", return_value=8.0):
             res = client.post(
                 "/api/jobs",
+                headers={"Authorization": f"Bearer {reg['token']}"},
                 files={"file": ("live.mp4", io.BytesIO(b"live-bytes"), "video/mp4")},
                 data={"rights_confirmed": "true"},
             )
-        assert res.status_code == 202
-        job = client.get(f"/api/jobs/{res.json()['id']}").json()
-        assert job["status"] == "error"
-        assert "daily paid api cap" in (job["error"] or "").lower()
-        assert job["segments"] == []
+        assert res.status_code == 429
+        assert "daily paid api cap" in res.json()["detail"].lower()
 
     def test_redub_persists_edits_and_recomputes_coverage(self, isolated_env):
         client = TestClient(main.app)
