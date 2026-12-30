@@ -69,6 +69,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
 
   // Playback state
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const dubbedAudioRef = useRef<HTMLAudioElement | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [audioTrack, setAudioTrack] = useState<'dubbed' | 'original'>('dubbed');
@@ -163,21 +164,36 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
     return () => window.clearInterval(id);
   }, [isPlaying, job.duration, job.videoUrl]);
 
-  // Sync HTML5 video when a local file is loaded
+  // Sync HTML5 video and dubbed audio track when loaded
   useEffect(() => {
     const v = videoRef.current;
-    if (!v || !job.videoUrl) return;
-    if (isPlaying) {
-      v.play().catch(() => setIsPlaying(false));
-    } else {
-      v.pause();
+    const a = dubbedAudioRef.current;
+    if (v && job.videoUrl) {
+      if (isPlaying) {
+        v.play().catch(() => setIsPlaying(false));
+      } else {
+        v.pause();
+      }
     }
-  }, [isPlaying, job.videoUrl]);
+    if (a && job.dubbedAudioUrl) {
+      if (isPlaying && audioTrack === 'dubbed') {
+        if (v && Math.abs(a.currentTime - v.currentTime) > 0.25) {
+          a.currentTime = v.currentTime;
+        }
+        a.play().catch(() => {});
+      } else {
+        a.pause();
+      }
+    }
+  }, [isPlaying, audioTrack, job.videoUrl, job.dubbedAudioUrl]);
 
-  // Optional gentle mute indication for dubbed vs original in MOCK_MODE
+  // Switch between original video audio and real dubbed audio track
   useEffect(() => {
     if (videoRef.current && job.videoUrl) {
-      videoRef.current.muted = audioTrack === 'dubbed' && !job.dubbedAudioUrl;
+      videoRef.current.muted = audioTrack === 'dubbed';
+    }
+    if (dubbedAudioRef.current && job.dubbedAudioUrl) {
+      dubbedAudioRef.current.muted = audioTrack !== 'dubbed';
     }
   }, [audioTrack, job.videoUrl, job.dubbedAudioUrl]);
 
@@ -249,6 +265,9 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
     setReplayWord(null);
     if (videoRef.current && job.videoUrl) {
       videoRef.current.currentTime = clamped;
+    }
+    if (dubbedAudioRef.current && job.dubbedAudioUrl) {
+      dubbedAudioRef.current.currentTime = clamped;
     }
   };
 
@@ -709,6 +728,14 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
 
           {/* Player Viewport */}
           <div className="relative flex min-h-[290px] flex-col justify-between overflow-hidden rounded-xl border border-white/10 bg-gradient-to-br from-[#0D1438] via-[#080C22] to-[#130A2B] sm:min-h-[340px]">
+            {job.dubbedAudioUrl && (
+              <audio
+                ref={dubbedAudioRef}
+                src={job.dubbedAudioUrl}
+                preload="auto"
+                className="sr-only"
+              />
+            )}
             {job.videoUrl ? (
               <video
                 ref={videoRef}

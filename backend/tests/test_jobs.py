@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from backend.app import config, db, main
 from backend.app.models import TranscriptSegment
+from backend.app.services.pipeline import build_cache_key
 
 
 @pytest.fixture()
@@ -64,7 +65,7 @@ class TestBackgroundJobs:
     def test_cache_hit_restores_segments_honestly(self, isolated_env):
         raw = b"cached-video-bytes"
         file_hash = hashlib.sha256(raw).hexdigest()
-        cache_key = f"{file_hash}:en-IN:hi-IN"
+        cache_key = build_cache_key(file_hash, "en-IN", "hi-IN", [])
         seg = TranscriptSegment(
             id="seg-1",
             start=0.0,

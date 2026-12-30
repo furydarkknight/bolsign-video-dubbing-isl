@@ -36,6 +36,12 @@ from .models import (
 )
 from .services.cleanup import cleanup_old_files
 from .services.media import MediaError, probe_video_duration
+from .services.pipeline import (
+    DailyCapExceeded,
+    build_cache_key,
+    run_dubbing_pipeline,
+    run_redub_pipeline,
+)
 from .services.qa import answer_from_transcript
 
 app = FastAPI(title="BolSign API", version="0.1.0")
@@ -217,7 +223,7 @@ def _initial_steps() -> List[PipelineStepState]:
     ]
 
 
-def _process_job_background(
+async def _process_job_background(
     job_id: str,
     upload_path: Path,
     file_hash: str,
@@ -293,21 +299,15 @@ def _process_job_background(
             save_job(job, file_hash=file_hash)
             return
 
-        # Live pipeline steps (FFmpeg extraction + Sarvam STT/Translate/TTS + merge)
-        # will be executed here in Phase 3. Until then, report status honestly.
-        upload_path.unlink(missing_ok=True)
-        job.status = "error"
-        job.error = "Live FFmpeg + Sarvam dubbing pipeline is not wired yet (Phase 3)."
-        job.steps = [
-            PipelineStepState(
-                key=s.key,
-                label=s.label,
-                status="error" if s.key == "extract" else "skipped",
-                detail=job.error if s.key == "extract" else "Not run",
-            )
-            for s in job.steps
-        ]
-        save_job(job, file_hash=file_hash)
+        await run_dubbing_pipeline(
+            job=job,
+            upload_path=upload_path,
+            file_hash=file_hash,
+            cache_key=cache_key,
+            tokenize_fn=_tokenize,
+            coverage_fn=_compute_coverage,
+            save_fn=save_job,
+        )
     except Exception as exc:
         upload_path.unlink(missing_ok=True)
         job.status = "error"
@@ -391,7 +391,7 @@ async def create_job(
         )
 
     file_hash = hasher.hexdigest()
-    cache_key = f"{file_hash}:{source_lang}:{target_lang}"
+    cache_key = build_cache_key(file_hash, source_lang, target_lang, locked)
 
     job = DubJob(
         id=job_id,
@@ -434,21 +434,55 @@ def get_job(job_id: str):
     return job
 
 
+@app.get("/api/jobs/{job_id}/dubbed-audio")
+def get_dubbed_audio(job_id: str):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job_id):
+        raise HTTPException(status_code=400, detail="Invalid job ID.")
+    outputs_root = settings.OUTPUTS_DIR.resolve()
+    audio_path = (outputs_root / f"{job_id}.wav").resolve()
+    try:
+        audio_path.relative_to(outputs_root)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Dubbed audio not found.") from exc
+    if not audio_path.is_file():
+        raise HTTPException(status_code=404, detail="Dubbed audio not found or expired.")
+    return FileResponse(str(audio_path), media_type="audio/wav", filename=f"{job_id}-dubbed.wav")
+
+
 @app.post("/api/jobs/{job_id}/redub", response_model=DubJob)
-def redub_job(job_id: str, payload: RedubRequest, request: Request):
+async def redub_job(job_id: str, payload: RedubRequest, request: Request):
     _check_rate_limit(request)
     job = load_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found or expired.")
-    updated_segments = []
-    for seg in payload.segments:
-        seg.words = _tokenize(seg.sourceText, seg.start, seg.end, payload.lockedTerms)
-        updated_segments.append(seg)
-    job.segments = updated_segments
-    job.targetLang = payload.targetLang
-    job.lockedTerms = payload.lockedTerms
-    job.coverage = _compute_coverage(updated_segments)
-    job.notice = "Transcript updated and re-dubbed."
+
+    if job.mockMode or settings.MOCK_MODE or not settings.sarvam_configured:
+        updated_segments = []
+        for seg in payload.segments:
+            seg.words = _tokenize(seg.sourceText, seg.start, seg.end, payload.lockedTerms)
+            updated_segments.append(seg)
+        job.segments = updated_segments
+        job.targetLang = payload.targetLang
+        job.lockedTerms = payload.lockedTerms
+        job.coverage = _compute_coverage(updated_segments)
+        job.notice = "Transcript updated in MOCK_MODE (audio was not regenerated)."
+        save_job(job)
+        return job
+
+    try:
+        job, _, _ = await run_redub_pipeline(
+            job=job,
+            new_segments=payload.segments,
+            target_lang=payload.targetLang,
+            locked_terms=payload.lockedTerms,
+            tokenize_fn=_tokenize,
+            coverage_fn=_compute_coverage,
+        )
+    except DailyCapExceeded as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except MediaError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
     save_job(job)
     return job
 
