@@ -43,6 +43,12 @@ from .services.pipeline import (
     run_redub_pipeline,
 )
 from .services.qa import answer_from_transcript
+from .services.tokenizer import (
+    STOP_WORDS,
+    VOCAB_GLOSSES,
+    compute_coverage as _compute_coverage,
+    tokenize_text as _tokenize,
+)
 
 app = FastAPI(title="BolSign API", version="0.1.0")
 
@@ -60,25 +66,7 @@ RATE_LIMIT_PER_MIN = settings.RATE_LIMIT_PER_MIN
 UPLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MiB
 
 ALLOWED_EXTS = {".mp4", ".mov", ".webm"}
-SIGNED_VOCAB = {
-    "hello", "welcome", "today", "learn", "understand", "example", "question", "answer",
-    "start", "stop", "next", "first", "second", "last", "number", "name", "value", "data",
-    "code", "program", "computer", "memory", "store", "save", "read", "write", "print",
-    "input", "output", "file", "folder", "variable", "function", "return", "loop", "repeat",
-    "condition", "if", "else", "true", "false", "array", "list", "index", "pointer",
-    "string", "integer", "boolean", "object", "class", "method", "parameter", "argument",
-    "error", "bug", "fix", "test", "run", "build", "check", "compare", "equal", "add",
-    "subtract", "count", "sum", "zero", "one", "two", "three", "size", "length", "fast",
-    "slow", "simple", "important", "step", "order", "search", "sort", "stack", "queue",
-    "tree", "node", "graph", "algorithm", "key", "map", "copy", "delete", "create",
-    "update", "open", "close", "show", "find", "change", "same", "different", "end",
-    "we", "you", "this", "each", "every", "box", "line", "time", "result", "help",
-}
-STOP_WORDS = {
-    "a", "an", "the", "is", "are", "was", "were", "be", "been", "being", "of", "in", "to",
-    "for", "on", "at", "by", "with", "from", "as", "into", "that", "which", "it", "its",
-    "or", "and", "so", "then", "than", "very", "just", "also", "our", "your", "can", "will",
-}
+SIGNED_VOCAB = VOCAB_GLOSSES  # backward-compatible alias
 
 
 def _get_client_ip(request: Request) -> str:
@@ -113,60 +101,6 @@ def _check_rate_limit(request: Request) -> None:
     if len(q) >= settings.RATE_LIMIT_PER_MIN:
         raise HTTPException(status_code=429, detail="Rate limit exceeded. Please wait a minute.")
     q.append(now)
-
-
-def _tokenize(text: str, start: float, end: float, locked: List[str]) -> List[WordToken]:
-    locked_set = {t.strip().lower() for t in locked if t.strip()}
-    words = text.split()
-    if not words:
-        return []
-    step = (end - start) / len(words)
-    out: List[WordToken] = []
-    for i, w in enumerate(words):
-        norm = re.sub(r"[^a-z0-9']", "", w.lower())
-        if not norm or norm in STOP_WORDS:
-            status = "skipped"
-            gloss = None
-        elif norm in SIGNED_VOCAB or (norm.endswith("s") and norm[:-1] in SIGNED_VOCAB):
-            status = "signed"
-            gloss = norm.upper()
-        else:
-            status = "fingerspelled"
-            gloss = norm.upper()
-        out.append(
-            WordToken(
-                word=w,
-                normalized=norm,
-                start=round(start + i * step, 2),
-                end=round(start + (i + 1) * step, 2),
-                status=status,
-                locked=norm in locked_set,
-                gloss=gloss,
-            )
-        )
-    return out
-
-
-def _compute_coverage(segments: List[TranscriptSegment]) -> CoverageStats:
-    s = f = k = 0
-    for seg in segments:
-        for w in seg.words:
-            if w.status == "signed":
-                s += 1
-            elif w.status == "fingerspelled":
-                f += 1
-            else:
-                k += 1
-    total = max(s + f + k, 1)
-    return CoverageStats(
-        total=s + f + k,
-        signed=s,
-        fingerspelled=f,
-        skipped=k,
-        signedPct=round(s / total * 100),
-        fingerspelledPct=round(f / total * 100),
-        skippedPct=round(k / total * 100),
-    )
 
 
 def _sample_segments(locked: List[str]) -> List[TranscriptSegment]:
@@ -485,6 +419,30 @@ async def redub_job(job_id: str, payload: RedubRequest, request: Request):
 
     save_job(job)
     return job
+
+
+@app.get("/api/lexicon")
+def get_lexicon():
+    """Return the single backend source of truth for ISL vocab slots and stop-words."""
+    return {
+        "vocab": sorted(VOCAB_GLOSSES),
+        "stopWords": sorted(STOP_WORDS),
+        "supportedScript": "Latin (English)",
+        "note": "Placeholder vocabulary slots pending licensed SiGML gesture assets.",
+    }
+
+
+@app.post("/api/tokenize")
+def api_tokenize(payload: dict):
+    text = str(payload.get("text") or "")
+    start = float(payload.get("start", 0.0))
+    end = float(payload.get("end", 1.0))
+    locked = payload.get("lockedTerms") or []
+    words = _tokenize(text, start, end, locked)
+    temp_seg = TranscriptSegment(
+        id="preview", start=start, end=end, sourceText=text, translatedText=text, words=words
+    )
+    return {"words": [w.model_dump() for w in words], "coverage": _compute_coverage([temp_seg]).model_dump()}
 
 
 @app.post("/api/jobs/{job_id}/ask", response_model=AskAnswer)

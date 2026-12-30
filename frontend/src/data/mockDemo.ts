@@ -151,24 +151,34 @@ export function computeCoverage(segments: TranscriptSegment[]): CoverageStats {
   let signed = 0;
   let fingerspelled = 0;
   let skipped = 0;
+  let unsupported = 0;
 
   for (const seg of segments) {
     for (const w of seg.words) {
       if (w.status === 'signed') signed += 1;
       else if (w.status === 'fingerspelled') fingerspelled += 1;
+      else if (w.status === 'unsupported') unsupported += 1;
       else skipped += 1;
     }
   }
 
-  const total = Math.max(signed + fingerspelled + skipped, 1);
+  const totalCount = signed + fingerspelled + skipped + unsupported;
+  const total = Math.max(totalCount, 1);
+  const islSupported = unsupported === 0;
   return {
-    total: signed + fingerspelled + skipped,
+    total: totalCount,
     signed,
     fingerspelled,
     skipped,
+    unsupported,
     signedPct: Math.round((signed / total) * 100),
     fingerspelledPct: Math.round((fingerspelled / total) * 100),
     skippedPct: Math.round((skipped / total) * 100),
+    unsupportedPct: Math.round((unsupported / total) * 100),
+    islSupported,
+    islNotice: islSupported
+      ? undefined
+      : 'ISL vocabulary lookup currently supports English (Latin) source text only. Non-Latin words are marked unsupported rather than skipped.',
   };
 }
 

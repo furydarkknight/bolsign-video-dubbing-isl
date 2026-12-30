@@ -7,7 +7,7 @@ class WordToken(BaseModel):
     normalized: str
     start: float
     end: float
-    status: Literal["signed", "fingerspelled", "skipped"]
+    status: Literal["signed", "fingerspelled", "skipped", "unsupported"]
     locked: bool = False
     gloss: Optional[str] = None
 
@@ -27,9 +27,13 @@ class CoverageStats(BaseModel):
     signed: int = 0
     fingerspelled: int = 0
     skipped: int = 0
+    unsupported: int = 0
     signedPct: int = 0
     fingerspelledPct: int = 0
     skippedPct: int = 0
+    unsupportedPct: int = 0
+    islSupported: bool = True
+    islNotice: Optional[str] = None
 
 
 class PipelineStepState(BaseModel):

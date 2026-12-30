@@ -32,6 +32,23 @@ export async function fetchHealth(): Promise<BackendHealth> {
   }
 }
 
+export interface LexiconPayload {
+  vocab: string[];
+  stopWords: string[];
+  supportedScript: string;
+  note: string;
+}
+
+export async function fetchLexicon(): Promise<LexiconPayload | null> {
+  try {
+    const res = await fetch('/api/lexicon', { method: 'GET' });
+    if (!res.ok) return null;
+    return res.json();
+  } catch {
+    return null;
+  }
+}
+
 export async function createBackendJob(params: {
   file: File;
   sourceLang: LanguageCode;

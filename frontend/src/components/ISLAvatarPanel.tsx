@@ -181,9 +181,11 @@ export const ISLAvatarPanel: React.FC<ISLAvatarPanelProps> = ({
                 }`}
               >
                 {activeWord.status === 'signed'
-                  ? `GLOSS: ${activeWord.gloss ?? activeWord.normalized.toUpperCase()}`
+                  ? `VOCAB: ${activeWord.gloss ?? activeWord.normalized.toUpperCase()}`
                   : activeWord.status === 'fingerspelled'
                   ? `SPELL: ${letters[letterIndex] ?? activeWord.normalized[0]?.toUpperCase() ?? ''}`
+                  : activeWord.status === 'unsupported'
+                  ? `UNSUPPORTED: ${activeWord.word}`
                   : `SKIP: ${activeWord.word}`}
               </span>
               {activeWord.locked && (
@@ -255,18 +257,25 @@ export const ISLAvatarPanel: React.FC<ISLAvatarPanelProps> = ({
         {/* Coverage meter */}
         <div className="rounded-xl border border-white/10 bg-black/25 p-3">
           <div className="mb-1.5 flex items-center justify-between text-[11px]">
-            <span className="font-semibold text-slate-200">Sign coverage meter</span>
+            <span className="font-semibold text-slate-200">Vocabulary coverage (placeholder rig)</span>
             <span className="text-slate-400">{coverage.total} words</span>
           </div>
-          <div className="flex h-2 w-full overflow-hidden rounded-full bg-white/10" role="img" aria-label={`${coverage.signedPct}% signed, ${coverage.fingerspelledPct}% fingerspelled, ${coverage.skippedPct}% skipped`}>
+          <div
+            className="flex h-2 w-full overflow-hidden rounded-full bg-white/10"
+            role="img"
+            aria-label={`${coverage.signedPct}% in vocabulary, ${coverage.fingerspelledPct}% fingerspelled, ${coverage.skippedPct}% skipped${coverage.unsupportedPct ? `, ${coverage.unsupportedPct}% unsupported script` : ''}`}
+          >
             <div style={{ width: `${coverage.signedPct}%` }} className="h-full bg-[#19C6D1]" />
             <div style={{ width: `${coverage.fingerspelledPct}%` }} className="h-full bg-[#E0398B]" />
             <div style={{ width: `${coverage.skippedPct}%` }} className="h-full bg-slate-500" />
+            {(coverage.unsupportedPct ?? 0) > 0 && (
+              <div style={{ width: `${coverage.unsupportedPct}%` }} className="h-full bg-amber-400" />
+            )}
           </div>
           <div className="mt-2 grid grid-cols-3 gap-1 text-[10px] text-slate-300">
             <span className="flex items-center gap-1">
               <span className="h-2 w-2 rounded-full bg-[#19C6D1]" />
-              {coverage.signedPct}% signed
+              {coverage.signedPct}% in vocab
             </span>
             <span className="flex items-center gap-1">
               <span className="h-2 w-2 rounded-full bg-[#E0398B]" />
@@ -277,6 +286,11 @@ export const ISLAvatarPanel: React.FC<ISLAvatarPanelProps> = ({
               {coverage.skippedPct}% skipped
             </span>
           </div>
+          {coverage.islSupported === false && coverage.islNotice && (
+            <p className="mt-2 rounded-md border border-amber-400/30 bg-amber-400/10 px-2 py-1 text-[10px] leading-snug text-amber-200">
+              {coverage.islNotice}
+            </p>
+          )}
         </div>
 
         <p className="flex items-start gap-1.5 text-[10px] leading-snug text-slate-400">

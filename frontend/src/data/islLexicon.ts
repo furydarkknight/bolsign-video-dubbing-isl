@@ -131,29 +131,52 @@ export const SKIPPED_STOP_WORDS = new Set([
   'let', 'lets', "let's", 'now', 'here', 'there', 'have', 'has', 'had', 'do', 'does',
 ]);
 
+let activeStopWords = SKIPPED_STOP_WORDS;
+let activeVocabSet = new Set(Object.keys(PROGRAMMING_ISL_GLOSS_MAP));
+
+/** Hydrate tokenizer sets from backend GET /api/lexicon (single source of truth). */
+export function setBackendLexicon(vocab: string[], stopWords: string[]): void {
+  activeVocabSet = new Set(vocab.map((w) => w.toLowerCase()));
+  activeStopWords = new Set(stopWords.map((w) => w.toLowerCase()));
+}
+
+function hasNonLatinLetters(raw: string): boolean {
+  for (const ch of raw) {
+    const code = ch.charCodeAt(0);
+    if (code > 127 && /\p{L}/u.test(ch)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function normalizeWord(raw: string): string {
   return raw.toLowerCase().replace(/[^a-z0-9']/g, '');
 }
 
 export function classifyWord(raw: string): {
   normalized: string;
-  status: 'signed' | 'fingerspelled' | 'skipped';
+  status: 'signed' | 'fingerspelled' | 'skipped' | 'unsupported';
   gloss?: string;
 } {
+  if (hasNonLatinLetters(raw)) {
+    const normalized = raw.toLowerCase().replace(/[\s.,!?;:"()[\]{}।]+/g, '').trim() || raw.trim();
+    return { normalized, status: 'unsupported' };
+  }
   const normalized = normalizeWord(raw);
-  if (!normalized || SKIPPED_STOP_WORDS.has(normalized)) {
+  if (!normalized || activeStopWords.has(normalized)) {
     return { normalized, status: 'skipped' };
   }
-  const entry = PROGRAMMING_ISL_GLOSS_MAP[normalized];
-  if (entry) {
-    return { normalized, status: 'signed', gloss: entry.gloss };
+  if (activeVocabSet.has(normalized)) {
+    const entry = PROGRAMMING_ISL_GLOSS_MAP[normalized];
+    return { normalized, status: 'signed', gloss: entry?.gloss ?? normalized.toUpperCase() };
   }
   // Simple singularization fallback (e.g., arrays -> array, loops -> loop)
   if (normalized.endsWith('s') && normalized.length > 3) {
     const singular = normalized.slice(0, -1);
-    const sEntry = PROGRAMMING_ISL_GLOSS_MAP[singular];
-    if (sEntry) {
-      return { normalized: singular, status: 'signed', gloss: sEntry.gloss };
+    if (activeVocabSet.has(singular)) {
+      const sEntry = PROGRAMMING_ISL_GLOSS_MAP[singular];
+      return { normalized: singular, status: 'signed', gloss: sEntry?.gloss ?? singular.toUpperCase() };
     }
   }
   return { normalized, status: 'fingerspelled', gloss: normalized.toUpperCase() };

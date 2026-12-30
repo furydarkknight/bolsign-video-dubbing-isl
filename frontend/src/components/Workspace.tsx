@@ -41,8 +41,10 @@ import {
   BackendHealth,
   createBackendJob,
   fetchBackendJob,
+  fetchLexicon,
   redubBackendJob,
 } from '../lib/api';
+import { setBackendLexicon } from '../data/islLexicon';
 
 const ACCEPTED_EXTS = ['.mp4', '.mov', '.webm'];
 const SAMPLE_JOB_ID = 'demo-arrays-pointers';
@@ -196,6 +198,16 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
       dubbedAudioRef.current.muted = audioTrack !== 'dubbed';
     }
   }, [audioTrack, job.videoUrl, job.dubbedAudioUrl]);
+
+  // Hydrate shared tokenizer vocab & stop-words from backend when online
+  useEffect(() => {
+    if (!health.online) return;
+    fetchLexicon().then((lex) => {
+      if (lex) {
+        setBackendLexicon(lex.vocab, lex.stopWords);
+      }
+    });
+  }, [health.online]);
 
   // Load persisted job from backend (?job=<id> or sessionStorage) if present;
   // otherwise show the clearly labelled sample lecture.
@@ -351,8 +363,15 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
   };
 
   const handleTargetLangChange = (code: LanguageCode) => {
-    setTargetLang(code);
     if (isSampleJob && job.status === 'ready') {
+      if (dirtyTranscript) {
+        const ok = window.confirm(
+          'You have unsaved transcript edits. Changing the target language on the sample lecture will replace your edits with sample translations. Continue?'
+        );
+        if (!ok) return;
+        setDirtyTranscript(false);
+      }
+      setTargetLang(code);
       const updatedSegments = buildMockSegments(code, lockedTerms);
       setJob((prev) => ({
         ...prev,
@@ -361,8 +380,11 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
         coverage: computeCoverage(updatedSegments),
       }));
     } else if (!isSampleJob) {
+      setTargetLang(code);
       setJob((prev) => ({ ...prev, targetLang: code }));
       if (job.segments.length > 0) setDirtyTranscript(true);
+    } else {
+      setTargetLang(code);
     }
   };
 
@@ -977,7 +999,13 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
                           key={`${seg.id}-${idx}-${w.word}`}
                           type="button"
                           onClick={() => handleTapWord(w)}
-                          title={`${w.status.toUpperCase()}${w.locked ? ' · Locked term' : ''} — tap to replay`}
+                          title={`${
+                            w.status === 'signed'
+                              ? 'IN VOCABULARY'
+                              : w.status === 'unsupported'
+                              ? 'UNSUPPORTED SCRIPT'
+                              : w.status.toUpperCase()
+                          }${w.locked ? ' · Locked term' : ''} — tap to replay`}
                           className={`rounded-md border px-1.5 py-0.5 text-[11px] transition hover:scale-[1.03] ${
                             replayWord === w
                               ? 'border-[#19C6D1] bg-[#19C6D1]/25 text-white'
@@ -985,6 +1013,8 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
                               ? 'border-[#19C6D1]/25 bg-[#19C6D1]/10 text-[#9CF2F7]'
                               : w.status === 'fingerspelled'
                               ? 'border-[#E0398B]/30 bg-[#E0398B]/10 text-[#FFB1D4]'
+                              : w.status === 'unsupported'
+                              ? 'border-amber-400/35 bg-amber-400/10 text-amber-200'
                               : 'border-white/10 bg-white/5 text-slate-400'
                           }`}
                         >

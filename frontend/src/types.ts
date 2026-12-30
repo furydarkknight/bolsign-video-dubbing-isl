@@ -23,7 +23,7 @@ export interface WordToken {
   normalized: string;
   start: number;
   end: number;
-  status: 'signed' | 'fingerspelled' | 'skipped';
+  status: 'signed' | 'fingerspelled' | 'skipped' | 'unsupported';
   locked?: boolean;
   gloss?: string;
 }
@@ -43,9 +43,13 @@ export interface CoverageStats {
   signed: number;
   fingerspelled: number;
   skipped: number;
+  unsupported?: number;
   signedPct: number;
   fingerspelledPct: number;
   skippedPct: number;
+  unsupportedPct?: number;
+  islSupported?: boolean;
+  islNotice?: string;
 }
 
 export type PipelineStepKey =
