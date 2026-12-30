@@ -18,6 +18,7 @@ import {
   Clock,
   FileVideo,
   Info,
+  Hand,
 } from 'lucide-react';
 import {
   AskAnswer,
@@ -77,7 +78,8 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
   const [audioTrack, setAudioTrack] = useState<'dubbed' | 'original'>('dubbed');
   const [captionsOn, setCaptionsOn] = useState(true);
 
-  // Avatar controls
+  // Avatar controls (optional and off by default)
+  const [showAvatar, setShowAvatar] = useState(false);
   const [avatarSize, setAvatarSize] = useState<'compact' | 'expanded'>('compact');
   const [avatarPosition, setAvatarPosition] = useState<'left' | 'right'>('right');
   const [avatarSpeed, setAvatarSpeed] = useState(1);
@@ -716,7 +718,9 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
         {/* Video Player Column */}
         <section
           aria-label="Video player"
-          className={`glass-card flex flex-col justify-between p-4 sm:p-5 lg:col-span-8 ${playerColOrder}`}
+          className={`glass-card flex flex-col justify-between p-4 sm:p-5 ${
+            showAvatar ? `lg:col-span-8 ${playerColOrder}` : 'lg:col-span-12'
+          }`}
         >
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -842,6 +846,20 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
 
             <button
               type="button"
+              onClick={() => setShowAvatar((v) => !v)}
+              aria-pressed={showAvatar}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                showAvatar
+                  ? 'border-[#19C6D1]/45 bg-[#19C6D1]/15 text-[#8CF0F6]'
+                  : 'border-white/15 bg-white/5 text-slate-300 hover:text-white'
+              }`}
+            >
+              <Hand className="h-3.5 w-3.5" aria-hidden="true" />
+              {showAvatar ? 'Hide ISL Avatar' : 'Show ISL Avatar (Beta)'}
+            </button>
+
+            <button
+              type="button"
               onClick={() => setCaptionsOn((v) => !v)}
               className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
                 captionsOn
@@ -869,22 +887,24 @@ export const Workspace: React.FC<WorkspaceProps> = ({ health, initialDemo = true
           </div>
         </section>
 
-        {/* ISL Avatar Column */}
-        <div className={`lg:col-span-4 ${avatarColOrder}`}>
-          <ISLAvatarPanel
-            currentWord={currentWord}
-            replayWord={replayWord}
-            onClearReplay={() => setReplayWord(null)}
-            isPlaying={isPlaying}
-            coverage={job.coverage}
-            size={avatarSize}
-            onToggleSize={() => setAvatarSize((s) => (s === 'compact' ? 'expanded' : 'compact'))}
-            position={avatarPosition}
-            onTogglePosition={() => setAvatarPosition((p) => (p === 'right' ? 'left' : 'right'))}
-            speed={avatarSpeed}
-            onChangeSpeed={setAvatarSpeed}
-          />
-        </div>
+        {/* ISL Avatar Column (optional, off by default) */}
+        {showAvatar && (
+          <div className={`lg:col-span-4 ${avatarColOrder}`}>
+            <ISLAvatarPanel
+              currentWord={currentWord}
+              replayWord={replayWord}
+              onClearReplay={() => setReplayWord(null)}
+              isPlaying={isPlaying}
+              coverage={job.coverage}
+              size={avatarSize}
+              onToggleSize={() => setAvatarSize((s) => (s === 'compact' ? 'expanded' : 'compact'))}
+              position={avatarPosition}
+              onTogglePosition={() => setAvatarPosition((p) => (p === 'right' ? 'left' : 'right'))}
+              speed={avatarSpeed}
+              onChangeSpeed={setAvatarSpeed}
+            />
+          </div>
+        )}
       </div>
 
       {/* Bottom Row: Transcript + Tech-Term Lock + Ask the Video */}
