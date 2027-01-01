@@ -2,67 +2,102 @@
 
 > **Any lecture, in your language, whether you listen to it or watch it signed.**
 
-BolSign is a web app that dubs short educational videos (up to 2 minutes, configurable via `MAX_VIDEO_SECONDS`) into 11 Indian languages with review-before-voice editing, downloadable MP4 + SRT, accounts/credits (Razorpay test mode), and an optional beta ISL companion.
+BolSign is a web application for dubbing short educational videos (up to 2 minutes by default, configurable via `MAX_VIDEO_SECONDS`) into 11 Indian languages, with editable transcripts before voicing, downloadable dubbed MP4 + SRT captions, accounts with a credit ledger, transcript Q&A, and an optional beta Indian Sign Language (ISL) companion.
 
-## What Works Today
+> **Verification status**: The features listed below are **implemented, not verified in this environment** (`pytest`, `node`/`npm`, and backend dependencies were not installed when these docs were updated). See [CONTEXT.md](CONTEXT.md) for current gaps and planned work.
 
-### Phase 1: Security & Frontend–Backend Connection
-- **Path traversal protection** in `serve_spa` (repeated URL decoding, null-byte/backslash/leading-slash checks, `.resolve()` + `relative_to()` inside `FRONTEND_DIST`).
-- **Streaming upload limit** (`MAX_UPLOAD_MB`) with immediate `413` and partial-file cleanup.
-- **Server-side duration check** with `ffprobe` against `MAX_VIDEO_SECONDS` (single config value).
-- **Proxy-safe rate limiting** (`TRUSTED_PROXY_HOPS`: `1` on Render, `0` locally so spoofable headers are ignored).
-- **Automatic cleanup** of expired files, segment directories, SQLite `jobs`, `cache`, and expired `sessions`.
-- **Real backend connection**: Upload, polling, review, voicing, re-dub, and job loading call `frontend/src/lib/api.ts`. No fake pipeline timers. Sample data is used only for the clearly labelled sample lecture and is **never** attached to a user's upload.
-- **ISL avatar is optional and off by default** with a **Show ISL Avatar (Beta) / Hide ISL Avatar** toggle.
+## Features (Implemented, Not Verified)
 
-### Phase 2: Real Dubbing Pipeline
-- Background job queue (`POST /api/jobs` → `202 Accepted`, polled via `GET /api/jobs/{id}`) with real step statuses (`pending`, `running`, `done`, `skipped`, `error`).
-- FFmpeg audio extraction (mono 16 kHz WAV), chunking (`STT_CHUNK_SECONDS`, default `28.0s` for Sarvam's 30s REST limit), Sarvam `saaras:v4` STT with real segment timestamps, `mayura:v1` translation with locked terms & 1,000-char chunking, `bulbul:v4-flash` TTS, timing fit (`atempo` + `apad`), WAV merge, and MP4 mux (`-c:v copy -c:a aac`).
-- **All 11 supported languages validated & tested**: `en-IN`, `hi-IN`, `bn-IN`, `ta-IN`, `te-IN`, `mr-IN`, `gu-IN`, `kn-IN`, `ml-IN`, `pa-IN`, `od-IN`.
-- **Review before voicing**: Jobs can pause at `awaiting_review` so users edit transcript/translation before calling `POST /api/jobs/{id}/voice` (generating audio and downloadable MP4).
-- **Downloadable outputs**: `GET /api/jobs/{id}/dubbed-audio`, `GET /api/jobs/{id}/dubbed-video`, and client-side `.srt` export.
-- **Selective re-dub**: Regenerates translation/audio only for changed segments; edits are never silently discarded on language change.
+- **Upload & Validation**: MP4/MOV/WebM uploads with streaming size limit (`MAX_UPLOAD_MB`), `ffprobe` duration check (`MAX_VIDEO_SECONDS`), rights-confirmation checkbox, and background processing (`POST /api/jobs` → `202`).
+- **11 Indian Languages**: `en-IN`, `hi-IN`, `bn-IN`, `ta-IN`, `te-IN`, `mr-IN`, `gu-IN`, `kn-IN`, `ml-IN`, `pa-IN`, `od-IN`.
+- **Dubbing Pipeline**: FFmpeg mono 16 kHz audio extraction, silence-aware chunking (`STT_CHUNK_SECONDS`), Sarvam `saaras:v4` STT (word timestamps grouped into short sentences), `mayura:v1` translation with locked technical terms, `bulbul:v4-flash` TTS, `atempo` timing fit, WAV merge, and MP4 mux (`-c:v copy -c:a aac`).
+- **Review Before Voicing & Selective Re-dub**: Jobs can pause at `awaiting_review` before TTS/muxing (`POST /api/jobs/{id}/voice`). Edits trigger selective re-translation/TTS (`POST /api/jobs/{id}/redub`), rebuild the MP4 when the original upload is still present, and cache-bust media URLs (`?v=`).
+- **Outputs**: Authenticated dubbed audio (`WAV`) and video (`MP4`) downloads plus client-side `.srt` export.
+- **Accounts & Credits**: Salted `scrypt` password hashing, DB-backed bearer sessions, per-user job ownership, immutable SQLite credit ledger (`1 credit/min` rounded up, `3` free starter credits), automatic idempotent refund on job failure, and global daily API/credit caps.
+- **Razorpay (test mode only)**: Order creation, Checkout signature verification, and raw-body webhook handling are implemented for test keys (`rzp_test_...`), **not verified live**. Works as a mock order when `MOCK_MODE=true` and keys are absent.
+- **Ask the Video**: Deterministic keyword-overlap Q&A strictly grounded in transcript segments with clickable timestamp citations.
+- **Optional ISL Companion (Beta)**: Off by default behind a Show/Hide toggle. Uses a deterministic placeholder rig bound to ~110 English/Latin programming vocabulary slots and marks non-Latin words `unsupported`. No `.sigml` sign files are bundled yet; see [docs/ISL_SIGN_LICENSES.md](docs/ISL_SIGN_LICENSES.md).
 
-### Phase 3: Accounts, Credits & Razorpay (Test Mode)
-- Salted `scrypt` password hashing and DB-backed bearer sessions (`/api/auth/register`, `/api/auth/login`, `/api/auth/logout`, `/api/auth/me`, `DELETE /api/auth/me`).
-- Private per-user job isolation (`401` unauthenticated, `403` non-owner).
-- **Pricing**: `1 credit / minute` rounded up (`CREDITS_PER_MINUTE=1`), **`3` free credits** for new accounts (`NEW_USER_FREE_CREDITS=3`).
-- Immutable credit ledger with atomic debit, **automatic idempotent refund when a job fails**, and global daily spend cap (`DAILY_SPEND_CAP_CREDITS`).
-- **Razorpay** (`POST /api/payments/razorpay/order`, `/verify`, `/webhook`): HMAC-SHA256 verification of Checkout signatures (`order_id|payment_id`) and raw unparsed Webhook payloads (`X-Razorpay-Signature`), safe against duplicate webhooks. Works in `MOCK_MODE` without keys.
+## Quick Start
 
-### Phase 4: ISL Avatar & Licensing
-- See [docs/ISL_SIGN_LICENSES.md](docs/ISL_SIGN_LICENSES.md) for the candidate CWASA / SiGML / dataset licence matrix.
-- **No invented signs** and **no unlicensed sign files bundled**. Placeholder rig covers ~110 English/Latin programming vocabulary slots and is labelled **Beta: word-level signing, not a replacement for an interpreter** (`in vocab`, not `signed`).
-- Single backend tokenizer (`GET /api/lexicon`, `POST /api/tokenize`) marks non-Latin source text `unsupported` with an explicit notice instead of skipping it.
-
-### Phase 5: Launch Docs & Logging
-- [Privacy Policy](docs/PRIVACY_POLICY.md)
-- [Terms of Service](docs/TERMS_OF_SERVICE.md)
-- [Refund Policy](docs/REFUND_POLICY.md)
-- [Deployment Guide](docs/DEPLOYMENT.md)
-- Structured server logging via Python `logging` (`bolsign` logger) and `DELETE /api/auth/me` delete-my-data endpoint.
-
-## Quick Start & Tests
+Default `MOCK_MODE=true` runs without Sarvam or Razorpay keys.
 
 ```bash
 # Backend
 python -m venv .venv
 source .venv/bin/activate  # Windows: .venv\Scripts\activate
-pip install -r backend/requirements.txt pytest
-pytest -v
+pip install -r backend/requirements.txt
+cp .env.example .env
 uvicorn backend.app.main:app --host 0.0.0.0 --port 8000 --reload
 
-# Frontend
+# Frontend (separate terminal)
 cd frontend
 npm install
 npm run dev
 ```
 
-## Key Environment Variables
+Vite runs on `http://localhost:5173` and proxies `/api` and `/health` to `http://localhost:8000`.
 
-See `.env.example` for all variables: `MOCK_MODE`, `SARVAM_API_KEY`, `MAX_UPLOAD_MB`, `MAX_VIDEO_SECONDS`, `STT_CHUNK_SECONDS`, `JOB_RETENTION_MINUTES`, `DAILY_API_CAP`, `DAILY_SPEND_CAP_CREDITS`, `CREDITS_PER_MINUTE`, `NEW_USER_FREE_CREDITS`, `AUTH_REQUIRED`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, `TRUSTED_PROXY_HOPS`.
+### Tests & Build
+
+```bash
+# Backend tests (pytest is not listed in backend/requirements.txt)
+pip install pytest
+MOCK_MODE=true pytest -v
+
+# Frontend production build
+cd frontend && npm run build
+```
+
+No lint or frontend test scripts are currently configured in `frontend/package.json`.
+
+### Docker
+
+The multi-stage [Dockerfile](Dockerfile) builds the frontend, installs `ffmpeg` and `ffprobe`, and serves both API and SPA from FastAPI on port `10000`. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for Render Blueprint details.
+
+## Configuration
+
+See [.env.example](.env.example) for all environment variables and defaults. Note that `STT_PROVIDER`, `TRANSLATE_PROVIDER`, and `TTS_PROVIDER` are currently **unused**.
+
+## Project Layout
+
+```text
+backend/
+  app/
+    main.py            # FastAPI routes, middleware, SPA serving
+    config.py          # Env-backed Settings and SUPPORTED_LANGUAGES
+    db.py              # SQLite schema and query/ledger helpers
+    models.py          # Pydantic request/response models
+    providers/         # Provider ABCs and Sarvam AI client
+    services/          # Auth, cleanup, media (FFmpeg), payments, pipeline, QA, tokenizer
+  requirements.txt
+  tests/               # pytest suite (7 test modules)
+frontend/
+  src/
+    App.tsx            # Landing/workspace switch and health check
+    components/        # Landing sections, Workspace, AuthCreditsBar, ISLAvatarPanel
+    data/              # Language list, placeholder ISL lexicon, sample lecture helpers
+    lib/               # API client, transcript QA fallback, SRT exporter
+    types.ts
+  package.json
+  vite.config.ts
+docs/                  # Architecture/API, deployment, licences, policies
+Dockerfile
+render.yaml
+```
+
+## Documentation
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System flow, SQLite schema, and API reference
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — Local, Docker, Render, and Razorpay webhook setup
+- [docs/ISL_SIGN_LICENSES.md](docs/ISL_SIGN_LICENSES.md) — Candidate CWASA / SiGML / dataset licence matrix
+- [CONTEXT.md](CONTEXT.md) — Domain terms, constraints, current status, and known gaps
+- [AGENTS.md](AGENTS.md) — Instructions for AI coding agents
+- Policies: [Privacy](docs/PRIVACY_POLICY.md) · [Terms](docs/TERMS_OF_SERVICE.md) · [Refunds](docs/REFUND_POLICY.md)
 
 ## Limitations
-- `ffmpeg`/`ffprobe` are required for live media probing, extraction, merging, and MP4 muxing (installed automatically in `Dockerfile`).
-- Node.js (`npm`) is required to run `tsc`/`vite build`.
-- No commercially approved `.sigml` sign files are bundled yet; the optional ISL avatar stays off by default with a placeholder rig until approved assets are added.
+
+- `ffmpeg` and `ffprobe` are required for live media probing, extraction, merging, and MP4 muxing (installed in `Dockerfile`).
+- No commercially approved `.sigml` sign assets are bundled; the ISL avatar stays off by default.
+- No CI workflow is configured yet.
+- Licence: not yet decided for this repository.
