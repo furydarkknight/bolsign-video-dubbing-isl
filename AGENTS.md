@@ -61,3 +61,27 @@ There is no lint script, no frontend test script, and no CI workflow configured.
 - `render.yaml` disk mount / env defaults
 - Credit ledger uniqueness constraint (`idx_ledger_reason_ref`) and idempotent refund logic
 - No licence has been chosen for this repo — do not add a `LICENSE` file or claim one.
+
+## Keeping docs current
+
+Before starting a task, read CONTEXT.md.
+
+Before finishing a task that changes the code, update the affected docs
+in the same commit:
+
+| If you changed | Update |
+| --- | --- |
+| Features, status, known gaps, constraints, domain terms | CONTEXT.md |
+| Build/run/test commands, conventions, key paths | AGENTS.md |
+| API, database schema, job pipeline | docs/ARCHITECTURE.md |
+| Setup or user-facing behaviour | README.md |
+| Environment variables | .env.example |
+
+Rules
+- Edit the existing line instead of appending a new one. Delete what is no longer true.
+- CONTEXT.md describes the project as it is now. It is not a change log; git is.
+- Mark a feature "verified" only if you ran it. Otherwise "implemented, not verified".
+- Never write secrets or unfixed security issues into any doc.
+- Keep AGENTS.md under 150 lines and CONTEXT.md under 100.
+- Don't change the "Things not to touch" rules or this section without asking.
+- If nothing needs updating, say "Docs: no change needed" in your final reply.
